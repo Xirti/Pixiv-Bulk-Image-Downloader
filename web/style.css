@@ -36,7 +36,7 @@ header{height:68px;padding:0 4vw;display:flex;align-items:center;gap:28px;border
 @media(max-width:900px){.hero,.detail{grid-template-columns:1fr}.grid{grid-template-columns:repeat(3,1fr)}.viewer-grid{grid-template-columns:repeat(3,1fr)}.filters{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:600px){header nav,#mode{display:none}.hero{padding:35px 5vw}.filters{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,1fr)}.download{grid-template-columns:1fr}.viewer-grid{grid-template-columns:repeat(2,1fr)}}
 .detail-info,.detail-content{min-width:0}.collection-pages{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:18px}.view-more,.view-all{margin-top:12px;width:100%;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);border-radius:10px;padding:10px}.page-select{position:relative;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--surface);cursor:pointer}.page-select img{display:block;width:100%;aspect-ratio:1/1;object-fit:cover}.page-select input{position:absolute;left:7px;top:7px;z-index:2;width:18px;height:18px}.page-select span{position:absolute;right:6px;bottom:6px;background:var(--badge);border:1px solid var(--line);padding:3px 6px;border-radius:5px;font-size:10px}.help-button{min-height:44px;font-weight:700}.help-dialog{width:min(820px,92vw);max-height:min(82vh,760px);overflow:auto;padding:30px}.help-dialog::backdrop{background:rgba(0,0,0,.68)}.guide-lead{margin:4px 42px 20px 0;color:var(--muted);line-height:1.7}.guide-sections{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.guide-sections section{border:1px solid var(--line);border-radius:var(--radius);background:var(--surface-2);padding:16px;min-width:0}.guide-sections section:nth-child(2),.guide-sections section:last-child{grid-column:1/-1}.guide-sections h3{margin:0 0 8px;font-size:16px}.guide-sections p{margin:0;color:var(--muted);line-height:1.7;font-size:13px}.guide-sections code{background:var(--surface-2);color:var(--ink);border-radius:6px;padding:2px 5px}.network-card{margin-top:14px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface-2);padding:14px;display:grid;gap:10px}.network-heading{display:flex;justify-content:space-between;align-items:center;gap:12px}.network-heading span{color:var(--muted);font-size:12px}.network-checks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.network-checks span{border-radius:9px;background:var(--surface-2);border:1px solid var(--line);padding:9px 10px;font-size:12px;color:var(--ink)}#networkCheck{min-height:44px;justify-self:start;background:var(--action-fill);color:var(--on-accent);border-color:var(--line);font-weight:700}.image-unavailable{position:relative;background:var(--surface-2)!important;color:var(--muted)}img.image-unavailable{display:none!important}.poster.image-unavailable::after,.page-select.image-unavailable::after,.deck-card.image-unavailable::after,.viewer-grid figure.image-unavailable::after{content:"预览暂不可用";position:absolute;inset:0;display:grid;place-items:center;font-size:11px;color:var(--muted);background:var(--surface-2);pointer-events:none}
-@media(max-width:700px){.head-actions{gap:7px}.help-button{font-size:12px;padding:8px 10px}.help-dialog{padding:22px}.network-heading{align-items:flex-start;flex-direction:column}.network-checks{grid-template-columns:1fr}}@media(max-width:460px){.help-button{font-size:0}.help-button::after{content:"？帮助";font-size:12px}.login-button{padding:8px 10px}}
+@media(max-width:700px){.head-actions{gap:7px}.help-button{font-size:12px;padding:8px 10px}.help-dialog{padding:22px}.network-heading{align-items:flex-start;flex-direction:column}.network-checks{grid-template-columns:1fr}}@media(max-width:460px){.help-button{font-size:0}.help-button::after{content:"？说明";font-size:12px}.login-button{padding:8px 10px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important;animation-duration:.01ms!important}}
 
 /* Collection basket: a dedicated fullscreen page with layered jumps. */
@@ -298,11 +298,16 @@ body.viewer-open #backTop{top:12px}
 .app-dialog-heading h2 { margin: 0; font-size: 24px; font-weight: 650; }
 .app-dialog-heading > p { margin: 7px 0 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .help-dialog[open] { display: flex; flex-direction: column; gap: 14px; }
-.help-dialog > h2 { margin: 0; padding-right: 34px; font-size: 21px; font-weight: 600; }
+.guide-tabs { display: flex; gap: 4px; flex-shrink: 0; padding-right: 28px; border-bottom: 1px solid var(--line); }
+.guide-tabs button { flex: 1; min-width: 0; min-height: 36px; padding: 6px 4px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted); }
+.guide-tabs button[aria-selected=true] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 650; }
 .guide-panel { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-.guide-steps { display: grid; gap: 12px; margin: 0; }
-.guide-steps dt { font-weight: 650; }
-.guide-steps dd { margin: 3px 0 0; line-height: 1.55; color: var(--muted); }
+.guide-panel[hidden] { display: none; }
+.guide-steps { display: grid; gap: 12px; margin: 0; padding-left: 24px; }
+.guide-steps b { font-weight: 650; }
+.guide-steps p, .guide-tip { margin: 5px 0 0; line-height: 1.6; color: var(--muted); overflow-wrap: anywhere; }
+.guide-tip { margin: 0 0 10px; }
+.guide-network + .guide-tip { margin-top: 10px; }
 .guide-network { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 .guide-network summary { cursor: pointer; }
 .guide-network #networkGuidance:empty { display: none; }

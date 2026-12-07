@@ -233,7 +233,8 @@ class RequestCoordinator:
                     "queued": sum(map(len, self._queues.values())), "active": sum(self._active.values()),
                     "requests": self._requests, "rateLimits": self._limits,
                     "backoffLevel": self._backoff, "activity": self._rhythm.phase, "shared": shared,
-                    "downloadFeedback": self._feedback.snapshot(), "downloadWidth": self.download_width()}
+                    "downloadFeedback": self._feedback.snapshot(), "downloadWidth": self.download_width(),
+                    "downloadLimits": dict(DOWNLOAD_SLOT_LIMITS)}
 
     def _reset_download_feedback(self):
         initial = 2 if self._mode == "fast" else 1

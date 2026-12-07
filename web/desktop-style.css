@@ -244,7 +244,7 @@ body #backTop,.desktop-window body.viewer-open #backTop{top:calc(var(--chrome-he
 .capacity-dialog h2,.app-dialog-heading h2{font-size:21px;font-weight:600}
 .capacity-dialog p{font-size:13px;line-height:1.7}
 .app-dialog::backdrop,.capacity-dialog::backdrop{background:#0005;backdrop-filter:blur(5px)}
-.help-dialog,.desktop-window .help-dialog{inset:0;width:min(520px,calc(100vw - 32px));height:auto;max-height:calc(100dvh - 32px);margin:auto;padding:22px 24px;overflow:hidden;resize:none}
+.help-dialog,.desktop-window .help-dialog{inset:0;width:min(680px,calc(100vw - 32px));height:500px;max-height:calc(100dvh - 32px);margin:auto;padding:22px 24px;overflow:hidden;resize:none}
 .help-dialog>.guide-panel{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin}
 .help-dialog>.guide-panel::-webkit-scrollbar{display:block;width:6px}
 .help-dialog>.guide-panel::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px}

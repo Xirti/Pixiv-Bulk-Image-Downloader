@@ -4323,21 +4323,30 @@ async function syncAuthStatus() {
 function applyRequestPolicy(state) {
   const previousMode = requestPolicyMode;
   const wasWaiting = requestPolicyWaiting;
+  const modeIndex = REQUEST_MODES.indexOf(state.mode);
+  const modeLabel = REQUEST_MODE_LABELS[modeIndex];
+  const limits = state.downloadLimits;
+  const limit = limits?.[state.mode];
   requestPolicyMode = state.mode;
   requestBlockedKind = state.blockedKind || "";
   requestPolicyWaiting = Boolean(requestBlockedKind || state.cooldownSeconds);
   $("#requestResume").hidden = !requestBlockedKind;
   requestCooldownUntil = Date.now() + state.cooldownSeconds * 1000;
   if (!requestModeEditing) {
-    $("#requestMode").value = REQUEST_MODES.indexOf(state.mode);
-    $("#requestMode").setAttribute("aria-valuetext", REQUEST_MODE_LABELS[REQUEST_MODES.indexOf(state.mode)]);
+    $("#requestMode").value = modeIndex;
+    $("#requestMode").setAttribute("aria-valuetext", modeLabel);
   }
   $("#requestMode").disabled = false;
+  if (limits) {
+    const modeLimits = REQUEST_MODES.map((mode, index) => `${REQUEST_MODE_LABELS[index]} ${limits[mode]} 路`).join("、");
+    $("#guideDownloadLimits").textContent = `静态图并发上限为${modeLimits}，按网络情况自动调整。`;
+  }
+  const modeStatus = limit ? `${modeLabel} · 静态图最多 ${limit} 路，按网络情况自动调整` : modeLabel;
   $("#requestPolicyStatus").textContent = requestBlockedKind
     ? "请完成 Pixiv 登录或验证，再继续请求"
     : state.cooldownSeconds
     ? `请求冷却 · 剩余 ${state.cooldownSeconds} 秒`
-    : `${({safe: "安全", normal: "普通", fast: "激进"})[state.mode]} · 静态图并发上限 ${state.downloadWidth || 1} 路${state.queued?` · ${state.queued} 项排队`:""}`;
+    : `${modeStatus}${state.queued ? ` · ${state.queued} 项排队` : ""}`;
   if (state.mode === "safe" || state.cooldownSeconds || requestBlockedKind) cancelSearchPrefetch();
   else if (previousMode === "safe" || wasWaiting) scheduleSearchPrefetch(activeTagQuery, currentPage, activeSearchFilters, searchGeneration);
 }
@@ -4402,6 +4411,28 @@ $("#helpBtn").onclick = () => {
   showAppDialog(helpDialog);
   void refreshRequestPolicy();
 };
+const guideTabs = [...helpDialog.querySelectorAll("[data-guide-panel]")];
+function selectGuidePanel(tab) {
+  for (const button of guideTabs) {
+    const selected = button === tab;
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    $(`#${button.dataset.guidePanel}`).hidden = !selected;
+  }
+}
+for (const tab of guideTabs) {
+  tab.onclick = () => selectGuidePanel(tab);
+  tab.onkeydown = event => {
+    const index = guideTabs.indexOf(tab);
+    const next = event.key === "ArrowRight" ? (index + 1) % guideTabs.length
+      : event.key === "ArrowLeft" ? (index + guideTabs.length - 1) % guideTabs.length
+      : event.key === "Home" ? 0 : event.key === "End" ? guideTabs.length - 1 : null;
+    if (next === null) return;
+    event.preventDefault();
+    selectGuidePanel(guideTabs[next]);
+    guideTabs[next].focus();
+  };
+}
 helpDialog.addEventListener("close", () => {
   void fetchJson("/api/ui/guide", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({seen: true})})
     .catch(error => announceToast(error.message));

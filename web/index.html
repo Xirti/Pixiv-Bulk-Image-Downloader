@@ -1,5 +1,5 @@
 <!doctype html><html lang="zh-CN" data-theme-mode="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MOKU — Pixiv 搜图与采集</title><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/interaction.css"><link rel="stylesheet" href="/navigation.css"><link rel="stylesheet" href="/artist-page.css"><link rel="stylesheet" href="/account-page.css"><link rel="stylesheet" href="/download-statistics.css"><link rel="stylesheet" href="/cloud-controls.css"><link rel="stylesheet" href="/desktop-style.css"><link rel="stylesheet" href="/discovery-page.css"><link rel="stylesheet" href="/source-search.css"></head><body>
-<header class="app-header"><a class="brand" href="#home">MOKU</a><div class="head-actions"><button id="themeToggle" class="icon theme-toggle" type="button" aria-label="切换日夜界面">日夜</button><span id="mode">PIXIV PUBLIC</span><button id="helpBtn" class="help-button" type="button" aria-haspopup="dialog">？ 帮助</button></div></header>
+<header class="app-header"><a class="brand" href="#home">MOKU</a><div class="head-actions"><button id="themeToggle" class="icon theme-toggle" type="button" aria-label="切换日夜界面">日夜</button><span id="mode">PIXIV PUBLIC</span><button id="helpBtn" class="help-button" type="button" aria-haspopup="dialog">？ 使用说明</button></div></header>
 <aside class="page-rail" aria-label="页面导航">
   <div class="rail-history" aria-label="浏览记录"><button id="pageBack" type="button" title="返回" aria-label="返回上一页" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5-7 7 7 7M7 12h14"/></svg></button><button id="pageForward" type="button" title="前进" aria-label="前进到下一页" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 5 7 7-7 7M17 12H3"/></svg></button></div>
   <a href="#home" aria-label="搜索" title="搜索" aria-current="location"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z"/></svg></a>
@@ -87,23 +87,41 @@
   <button id="windowMaximize" type="button" data-window-action="toggle-maximize" aria-label="还原窗口" title="还原窗口"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="maximize-icon" d="M3 3h10v10H3Z"/><path class="restore-icon" d="M5 3h8v8M3 5h8v8H3Z"/></svg></button>
   <button type="button" data-window-action="close" aria-label="退出 MOKU" title="退出 MOKU"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M13 3 3 13"/></svg></button>
 </div>
-<dialog id="helpDialog" class="app-dialog help-dialog" aria-labelledby="helpTitle">
-  <button class="dialog-close icon" type="button" aria-label="关闭帮助">×</button>
-  <h2 id="helpTitle">快速上手</h2>
-  <div class="guide-panel">
-    <dl class="guide-steps">
-      <div><dt>搜索</dt><dd>标签用分号隔开，结果须匹配全部标签。日期按日本时间计算。</dd></div>
-      <div><dt>查看作品</dt><dd>点击预览，双击打开详情。用方向键翻图，按 Esc 关闭。</dd></div>
-      <div><dt>收藏与下载</dt><dd>点爱心收藏。勾选作品加入采集篮，多图可逐张选。</dd></div>
-      <div><dt>刷新</dt><dd>在空白处右键刷新。图片加载失败时可点击重试。</dd></div>
-    </dl>
+<dialog id="helpDialog" class="app-dialog help-dialog" aria-label="使用说明">
+  <button class="dialog-close icon" type="button" aria-label="关闭使用说明">×</button>
+  <div class="guide-tabs" role="tablist" aria-label="使用说明">
+    <button id="guideStartTab" type="button" role="tab" data-guide-panel="guideStart" aria-controls="guideStart" aria-selected="true">浏览与预览</button>
+    <button id="guideModesTab" type="button" role="tab" data-guide-panel="guideModes" aria-controls="guideModes" aria-selected="false" tabindex="-1">账号与下载</button>
+    <button id="guideNetworkTab" type="button" role="tab" data-guide-panel="guideNetwork" aria-controls="guideNetwork" aria-selected="false" tabindex="-1">模式与网络</button>
+  </div>
+  <section id="guideStart" class="guide-panel" role="tabpanel" aria-labelledby="guideStartTab" tabindex="0">
+    <ol class="guide-steps">
+      <li><b>搜索</b><p>选择标签、作品 ID 或画师，多个标签用 ; 分隔。同名作者先选候选。选好排序，再点「开始寻找」。最近搜索旁的垃圾桶清空记录，单条记录可用 × 删除。</p></li>
+      <li><b>排序与加载</b><p>滑块下方显示当前排序。作者／标签跳转、推荐与榜单默认等待「开始加载」；加载中点击可中断，完成后可重新加载；榜单按钮会重新检查最新可取得榜次。关注新作自动加载，其他入口可在「设置 → 常规」开启自动加载，并选择是否显示加载按钮。</p><p>按收藏数排序的范围：搜索最多 500 件候选；作者全部可见作品；榜单完整可取得榜次；推荐本次作品池。</p></li>
+      <li><b>预览</b><p>单击 0.65 秒后查看，双击进入详情。设置可选画面内放大或图片弹窗。弹窗左右箭头翻图，× 或 Esc 关闭；底部 −／＋切换小、中、大，「查看原图」按需加载并缓存 5 分钟。</p><p>敏感图片点击划线眼睛显示，离开且无交互 10 秒后重新模糊。</p></li>
+      <li><b>返回与刷新</b><p>作者名可点击跳转，也可选中复制。侧栏箭头或鼠标侧键前进／返回；输入框内侧键用于撤销／重做。空白处右键「刷新」，失败图片单击重试。</p></li>
+      <li><b>以图找图</b><p>从首页选择、拖入或粘贴图片，确认后上传 SauceNAO。官网可登录并手动验证，API Key 在设置中填写。结果使用网站缩略图。来源链接打开原站；Pixiv 标识进入站内检索。</p></li>
+    </ol>
+  </section>
+  <section id="guideModes" class="guide-panel" role="tabpanel" aria-labelledby="guideModesTab" tabindex="0" hidden>
+    <ol class="guide-steps">
+      <li><b>登录与账号</b><p>「我的账号」包含资料、关注、粉丝、收藏和设置。App 授权与网页登录任选一种。</p></li>
+      <li><b>收藏与关注</b><p>❤ 收藏作品，＋关注作者。可选公开／私密并编辑收藏标签，设置可固定默认方式。与下载勾选独立。</p></li>
+      <li><b>同步</b><p>账号数据持续缓存。资料页可点击「同步账号状态」，设置中也可立即同步或清除缓存。手动同步无需等待；自动同步间隔至少 3 分钟。其他设备的改动同步后显示。新作红点提示上次查看后的更新，查看作者或新作流后清除；检测与红点可分别关闭。</p></li>
+      <li><b>采集篮与下载</b><p>左上角勾选框负责选图，多图作品可进入详情逐张选择。采集篮保留选择，点击下载后确认目录、文件夹、清晰度与格式。</p><p>进度按图片张数推进，✅ 成功、❌ 失败。暂停任务可继续，历史记录可打开目录。动图支持 GIF、MP4（需 FFmpeg）和 ZIP 帧包。</p></li>
+    </ol>
+  </section>
+  <section id="guideNetwork" class="guide-panel" role="tabpanel" aria-labelledby="guideNetworkTab" tabindex="0" hidden>
+    <p id="guideDownloadLimits" class="guide-tip">静态图并发按网络情况自动调整。</p>
+    <p class="guide-tip">安全档请求间隔较长，普通和激进档可预加载搜索后续页。请求模式即时保存，限流时自动冷却。</p>
+    <button id="openRequestSettings" type="button">前往请求设置</button>
     <details class="guide-network">
       <summary>网络诊断</summary>
       <div class="network-card" aria-live="polite"><div class="network-heading"><b id="networkHeadline">Pixiv 线路</b><span id="networkRoute">等待检测</span></div><p id="networkGuidance"></p><div class="network-checks"><span id="pixivCheck">Pixiv 主站</span><span id="cdnCheck">图片线路</span></div><button id="networkCheck" type="button">检测网络</button></div>
     </details>
-  </div>
+    <p class="guide-tip">图片失败时可以先点击重试。迁移便携版时请复制完整的 MOKU 文件夹。</p>
+  </section>
   <div class="guide-links">
-    <button id="openRequestSettings" type="button">请求设置</button>
     <button data-open-project-notice type="button">使用与版权声明</button>
   </div>
 </dialog>
