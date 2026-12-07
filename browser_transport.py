@@ -28,6 +28,7 @@ from request_coordinator import RequestBlockedError
 
 from browser_profile import BrowserProfile, load_browser_profile
 from download_history import history_path
+from network_transport import PIXIV_HTTP_CLIENTS
 
 LOG = logging.getLogger("moku.http")
 
@@ -191,10 +192,10 @@ class BrowserTransport(AsyncCurlPool):
         self.configuration = profile if profile is not None else load_browser_profile(history_path().with_name("browser-profile.json"))
         self.profile = self.configuration.name
         super().__init__(
-            name="moku-browser-network", impersonate=self.profile, max_clients=8, trust_env=False,
+            name="moku-browser-network", impersonate=self.profile, max_clients=PIXIV_HTTP_CLIENTS, trust_env=False,
             allow_redirects=False, retry=0,
             extra_fp={"tls_permute_extensions": True},
-            curl_options={CurlOpt.SSL_OPTIONS: 16, CurlOpt.MAXCONNECTS: 8},
+            curl_options={CurlOpt.SSL_OPTIONS: 16, CurlOpt.MAXCONNECTS: PIXIV_HTTP_CLIENTS},
             curl_infos=[CurlInfo.NUM_CONNECTS],
         )
 

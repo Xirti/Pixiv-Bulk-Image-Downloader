@@ -65,7 +65,7 @@ from file_publish import (
 )
 from download_pipeline import DownloadAhead, DownloadSource, consume_downloads, stream_downloads
 from download_history import DownloadHistory, history_path
-from local_catalog import LocalCatalog
+from local_catalog import CatalogSchemaError, LocalCatalog
 from workspace_store import BasketRevisionConflict, TaskConflictError, TaskCapacityError, WorkspaceCapacityError, WorkspaceStore, account_scope
 from preview_resources import PreviewBusyError, PreviewCancelledError, PreviewResources
 from read_scope import ReadScopes, read_priority
@@ -73,9 +73,9 @@ from ugoira_export import MAX_ARCHIVE_BYTES as MAX_UGOIRA_BYTES, MAX_EXPANDED_BY
 from request_coordinator import REQUEST_PRIORITY, RequestCoordinator, RequestDeferredError, RequestBlockedError, TrackedReadEvent, authentication_recovery
 from browser_transport import BrowserTransport
 from browser_profile import load_browser_profile
-from shared_request_budget import SharedRequestBudget, priority_value
+from shared_request_budget import ANIMATION_DOWNLOAD_SECONDS, MAX_DOWNLOAD_SLOTS, SharedRequestBudget, priority_value
 from network_config import normalize_loopback_proxy, StrictLoopbackProxyHandler
-from network_transport import PooledOpener, classify_network_error
+from network_transport import PIXIV_HTTP_CLIENTS, PooledOpener, classify_network_error
 from pixiv_adapter import ArtworkRatingError, ArtworkVisibilityError, PixivPolicyError, build_download_context, build_search_url, build_ugoira_meta_url, build_user_profile_all_url, build_user_profile_works_url, build_user_search_url, is_allowed_pixiv_url, matches_tag_groups, normalize_detail, normalize_search_item, publication_date, publication_day_upper_bound, publication_timestamp, resolve_download_target, resolve_web_path, search_response_block, should_retry_status, valid_pixiv_id
 from search_service import SearchDateRange, SearchResultIndex, SearchInputError, SearchPageCache, build_result_page_rows, build_search_tag_groups, parse_search_date_range, parse_search_query, parse_search_tags, plan_download_chunks, prefetch_item_count, resolve_source_modes, result_window_trim_count
 from version import __version__
@@ -1015,7 +1015,8 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise PixivPolicyError("Pixiv 响应包含重定向，已按安全策略拒绝")
 
 
-PIXIV_OPENER = PooledOpener(StrictLoopbackProxyHandler({}), NoRedirectHandler())
+PIXIV_OPENER = PooledOpener(StrictLoopbackProxyHandler({}), NoRedirectHandler(),
+                           maximum=PIXIV_HTTP_CLIENTS, per_origin=PIXIV_HTTP_CLIENTS)
 PIXIV_PROXY = ""
 PIXIV_NETWORK_FINGERPRINT: tuple[str] | None = None
 PIXIV_NETWORK_CHECKED_AT = 0.0
@@ -1429,7 +1430,7 @@ def pixiv_request(
         opener, proxy = None, ""
         started = time.monotonic()
         try:
-            with REQUEST_COORDINATOR.slot(image_only, check_queue, download=download, priority=priority):
+            with REQUEST_COORDINATOR.slot(image_only, check_queue, download=download, archive=archive, priority=priority):
                 with PIXIV_NETWORK_LOCK:
                     opener, proxy = PIXIV_OPENER, PIXIV_PROXY
                 duration = max_duration if max_duration is not None else request_timeout
@@ -3296,7 +3297,8 @@ def _fetch_ugoira_source(
         with tempfile.TemporaryFile(dir=staging_root) as source:
             HTTP_LOG.info("download artwork=%s stage=archive", artwork_id)
             pixiv_request(zip_url, image_only=True, cancel_event=cancel_event,
-                          max_bytes=maximum_bytes, output=source, timeout=90, max_duration=600, download=True, archive=True)
+                          max_bytes=maximum_bytes, output=source, timeout=90,
+                          max_duration=ANIMATION_DOWNLOAD_SECONDS, download=True, archive=True)
             source.seek(0)
             entries = ugoira_zip_members(source)
             if entries != {frame["file"] for frame in meta["frames"]}:
@@ -3511,13 +3513,13 @@ def stage_artwork_groups(
             metrics = stream_downloads(
                 groups, resolve, expand, prepare, consume, cancel_event=cancel_event,
                 check=raise_if_search_cancelled, width=REQUEST_COORDINATOR.download_width,
-                detail_width=REQUEST_COORDINATOR.detail_width,
+                detail_width=REQUEST_COORDINATOR.detail_width, maximum=MAX_DOWNLOAD_SLOTS,
             )
         else:
             metrics = consume_downloads(
                 jobs(), prepare, consume, cancel_event=cancel_event,
                 check=raise_if_search_cancelled, width=REQUEST_COORDINATOR.download_width,
-                maximum=2 if any(detail.item.get("workType") == "ugoira" for detail, _ in groups) else 4,
+                maximum=2 if any(detail.item.get("workType") == "ugoira" for detail, _ in groups) else MAX_DOWNLOAD_SLOTS,
             )
         ordered = [file for key in sorted(files_by_order) for file in files_by_order[key]]
         staged.extend(ordered)
@@ -5094,7 +5096,7 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             present = LOCAL_CATALOG.existing_files(str(item["id"]), pages, quality,
                                                   format if item.get("workType") == "ugoira" else "source", directory)
-        except sqlite3.Error:
+        except (CatalogSchemaError, sqlite3.Error):
             # A broken optional index must not make downloads unusable.
             HTTP_LOG.warning("下载目录索引读取失败，将正常下载")
             return pages

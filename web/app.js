@@ -76,6 +76,7 @@ const batchCandidateResultPageByArtwork = new Map();
 const MAX_SELECTED_PAGES = 1000;
 const DOWNLOAD_CHUNK_ARTWORKS = 20;
 const DOWNLOAD_CHUNK_PAGES = 200;
+const DOWNLOAD_BATCH_IMAGE_PAGES = {safe: 1, normal: 4, fast: 8};
 const DETAIL_PAGE_WINDOW = 48;
 const DETAIL_REFRESH_COOLDOWN_MS = 30000;
 const BASKET_ARTWORK_WINDOW = 120;
@@ -3569,11 +3570,20 @@ function planContextDownloadChunks(groups) {
   }
   return [...buckets.values()].flatMap(bucket => {
     const chunks = [];
+    let images = [];
+    const flushImages = () => {
+      chunks.push(...planDownloadChunks(images, DOWNLOAD_BATCH_IMAGE_PAGES[requestPolicyMode]));
+      images = [];
+    };
     for (const group of bucket.groups) {
-      if ((selection.get(group.id)?.item.workType || "ugoira") === "ugoira") {
+      if (["illustration", "manga"].includes(selection.get(group.id)?.item.workType)) {
+        images.push(group);
+      } else {
+        flushImages();
         chunks.push(...planDownloadChunks([group]));
-      } else for(const page of group.pages)chunks.push({groups:[{id:group.id,pages:[page]}],pageCount:1});
+      }
     }
+    flushImages();
     return chunks.map(chunk => ({...chunk, context: bucket.context}));
   });
 }
@@ -3587,14 +3597,13 @@ function groupsForProgress(chunks) {
   return [...groups].sort(([a],[b])=>String(a).localeCompare(String(b))).map(([id,pages])=>({id,pages:[...pages].sort((a,b)=>a-b)}));
 }
 function prepareDownloadTask(chunks, taskOptions, previousTask) {
-  const signature = JSON.stringify({ chunks, taskOptions });
-  if (previousTask?.remainingChunks.length) {
-    // A retry owns its original naming rule, even after the preset is edited or hidden.
-    const withoutNaming = (key, value) => key === "namingRule" ? undefined : value;
-    if (JSON.stringify(JSON.parse(previousTask.signature), withoutNaming)
-        === JSON.stringify({ chunks, taskOptions }, withoutNaming)) {
-      return previousTask;
-    }
+  // An existing task keeps its actual chunks, request IDs and naming rule.
+  // Transfer mode and preset selection can change while that task is paused.
+  const pages = chunks.flatMap(chunk => chunk.groups.flatMap(group =>
+    group.pages.map(page => [group.id, page, contextKey(chunk.context)])));
+  const signature = JSON.stringify({pages, taskOptions}, (key, value) => key === "namingRule" ? undefined : value);
+  if (previousTask?.remainingChunks.length && previousTask.signature === signature) {
+    return previousTask;
   }
   return {
     id: nextDownloadRequestId(),
@@ -3907,23 +3916,21 @@ function scrollToResults() {
   $("#gallery").scrollIntoView({ behavior: "auto" });
 }
 
-function planDownloadChunks(groups) {
+function planDownloadChunks(groups, maxPages = DOWNLOAD_CHUNK_PAGES) {
   const chunks = [];
   let current = [];
   let pageCount = 0;
   for (const group of groups) {
-    for (let offset = 0; offset < group.pages.length; offset += DOWNLOAD_CHUNK_PAGES) {
-      const part = { ...group, pages: group.pages.slice(offset, offset + DOWNLOAD_CHUNK_PAGES) };
-      if (current.length && (
-        pageCount + part.pages.length > DOWNLOAD_CHUNK_PAGES
-        || current.length >= DOWNLOAD_CHUNK_ARTWORKS
-      )) {
+    for (let offset = 0; offset < group.pages.length;) {
+      if (pageCount >= maxPages || current.length >= DOWNLOAD_CHUNK_ARTWORKS) {
         chunks.push({ groups: current, pageCount });
         current = [];
         pageCount = 0;
       }
+      const part = { ...group, pages: group.pages.slice(offset, offset + maxPages - pageCount) };
       current.push(part);
       pageCount += part.pages.length;
+      offset += part.pages.length;
     }
   }
   if (current.length) chunks.push({ groups: current, pageCount });
@@ -4216,7 +4223,8 @@ $("#download").onclick = async () => {
     return;
   }
   const request = downloadPayload(item);
-  const chunks = request.body.pages.flatMap(page=>planDownloadChunks([{id:item.id,pages:[page]}]));
+  const maxPages = ["illustration", "manga"].includes(item.workType) ? DOWNLOAD_BATCH_IMAGE_PAGES[requestPolicyMode] : 1;
+  const chunks = planDownloadChunks([{id:item.id,pages:request.body.pages}], maxPages);
   const task = prepareDownloadTask(chunks, { endpoint: request.endpoint, body: request.body }, resumableSingleTask);
   const button = $("#download");
   singleDownloadPending = true;
@@ -4329,7 +4337,7 @@ function applyRequestPolicy(state) {
     ? "请完成 Pixiv 登录或验证，再继续请求"
     : state.cooldownSeconds
     ? `请求冷却 · 剩余 ${state.cooldownSeconds} 秒`
-    : `${({safe: "安全", normal: "普通", fast: "激进"})[state.mode]} · ${state.downloadWidth || 1} 路下载${state.queued?` · ${state.queued} 项排队`:""}`;
+    : `${({safe: "安全", normal: "普通", fast: "激进"})[state.mode]} · 静态图并发上限 ${state.downloadWidth || 1} 路${state.queued?` · ${state.queued} 项排队`:""}`;
   if (state.mode === "safe" || state.cooldownSeconds || requestBlockedKind) cancelSearchPrefetch();
   else if (previousMode === "safe" || wasWaiting) scheduleSearchPrefetch(activeTagQuery, currentPage, activeSearchFilters, searchGeneration);
 }

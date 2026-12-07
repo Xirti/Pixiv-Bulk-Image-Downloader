@@ -18,6 +18,10 @@ from runtime_identity import process_identity, windows_boot
 
 SLOT_WAIT_SECONDS = 15
 SEND_WAIT_SECONDS = 30
+ANIMATION_DOWNLOAD_SECONDS = 600
+DOWNLOAD_SLOT_WAIT_SECONDS = ANIMATION_DOWNLOAD_SECONDS + SEND_WAIT_SECONDS
+DOWNLOAD_SLOT_LIMITS = {"safe": 1, "normal": 3, "fast": 8}
+MAX_DOWNLOAD_SLOTS = DOWNLOAD_SLOT_LIMITS["fast"]
 # A safe download's longest rest (4.7 seconds) with maximum backoff is 18.8 s.
 MAX_LOCAL_PACING_SECONDS = 20
 
@@ -49,6 +53,11 @@ def priority_value(priority: int | ReadPriority) -> int:
     return priority.value if isinstance(priority, ReadPriority) else priority
 
 
+def slot_deadline(lane: str, entered: float) -> float:
+    # A healthy archive can occupy the last download slot for the full transfer.
+    return entered + (DOWNLOAD_SLOT_WAIT_SECONDS if lane == "download" else SLOT_WAIT_SECONDS)
+
+
 def retry_after_seconds(value: str | None, *, now: float | None = None) -> float | None:
     if not value:
         return None
@@ -65,8 +74,9 @@ class SharedRequestBudget:
         directory = os.environ.get("MOKU_SHARED_NETWORK_DIR")
         self.path = path or ((Path(directory) if directory else Path(os.environ["LOCALAPPDATA"]) / "MOKU-Shared") / "network.sqlite3")
         self._boot, self._before_boot = windows_boot()
-        # Previous releases also share this database and treat owner IDs as opaque.
-        identifier = uuid.uuid4().hex
+        # Older releases treat the identifier as opaque after the boot prefix.
+        # The suffix advertises support for the wider shared download lane.
+        identifier = uuid.uuid4().hex + ":d8"
         self.owner = f"boot:{self._boot}:{identifier}" if self._boot is not None else identifier
         self.pid = os.getpid()
         self.created = process_identity(self.pid)
@@ -277,8 +287,9 @@ class SharedRequestBudget:
 
     @contextmanager
     def slot(self, lane: str, check, *, priority: int | ReadPriority = 0,
-             maximum: int | Callable[[], int] = 2):
-        deadline = time.monotonic() + SLOT_WAIT_SECONDS
+             maximum: int | Callable[[], int] = 2, deadline: float | None = None):
+        if deadline is None:
+            deadline = slot_deadline(lane, time.monotonic())
         queued_priority = priority_value(priority)
         with self._ticket("slot", lane, queued_priority, check) as token:
             while True:
@@ -297,9 +308,15 @@ class SharedRequestBudget:
                     active = connection.execute("SELECT COUNT(*) FROM tickets WHERE kind='slot' AND lane=? AND running=1", (lane,)).fetchone()[0]
                     shared_maximum = 1 if safe else 2
                     if lane == "download" and not safe:
-                        ordinary = connection.execute("SELECT 1 FROM tickets JOIN owners ON tickets.owner=owners.id WHERE tickets.kind='slot' AND tickets.lane=? AND owners.mode!='fast' LIMIT 1", (lane,)).fetchone() is not None
-                        if not ordinary:
-                            shared_maximum = 4
+                        ordinary, legacy = connection.execute("""
+                            SELECT MAX(owners.mode!='fast'), MAX(owners.id NOT GLOB '*:d8')
+                            FROM tickets JOIN owners ON tickets.owner=owners.id
+                            WHERE tickets.kind='slot' AND tickets.lane='download'
+                        """).fetchone()
+                        if legacy:
+                            shared_maximum = 2 if ordinary else 4
+                        else:
+                            shared_maximum = DOWNLOAD_SLOT_LIMITS["normal"] if ordinary else MAX_DOWNLOAD_SLOTS
                     admitted = first and active < min(current_maximum, shared_maximum)
                     if admitted:
                         connection.execute("UPDATE tickets SET running=1 WHERE id=?", (token,))

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
@@ -805,22 +806,35 @@ class SourceSearch:
         with self._thumbnail_publication(token) as row:
             self.thumbnails.move_to_end(token)
             image = row["bytes"]
-        if image is None:
-            loaded = self._read_thumbnail(row["url"])
-            with self._thumbnail_publication(token, row):
-                if row["bytes"] is None:
-                    row["bytes"] = loaded
-                    self.thumbnail_bytes += len(loaded)
+            load = row.get("load")
+            owns_load = image is None and load is None
+            if owns_load:
+                load = row["load"] = Future()
+        if owns_load:
+            try:
+                image = self._read_thumbnail(row["url"])
+                with self._thumbnail_publication(token, row):
+                    row["bytes"] = image
+                    self.thumbnail_bytes += len(image)
                     for old in self.thumbnails.values():
                         if self.thumbnail_bytes <= 16 * 1024 * 1024:
                             break
                         if old is not row and old["bytes"] is not None:
                             self.thumbnail_bytes -= len(old["bytes"])
                             old["bytes"] = None
-                image = row["bytes"]
+                    load.set_result(image)
+            except BaseException as error:
+                load.set_exception(error)
+                raise
+            finally:
+                with self.lock:
+                    del row["load"]
+        elif image is None:
+            image = load.result()
         if deliver is not None:
             return deliver(image, lambda: self._thumbnail_publication(token, row))
-        return image
+        with self._thumbnail_publication(token, row):
+            return image
 
     def close(self):
         with self.lock:

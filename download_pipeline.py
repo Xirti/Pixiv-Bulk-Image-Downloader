@@ -1,8 +1,7 @@
-"""Bounded, ordered downloads with one consumer and cancellation-safe cleanup."""
+"""Bounded parallel downloads with one consumer and cancellation-safe cleanup."""
 from __future__ import annotations
 
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -39,7 +38,7 @@ class _Cancellation(threading.Event):
 
 
 def consume_downloads(jobs, prepare, consume, *, cancel_event, check, width, maximum=2):
-    """Prepare a bounded window; consume in order and close all resources.
+    """Prepare a bounded window; consume ready sources and close all resources.
 
     prepare returns a context manager. Its files remain owned until consume
     finishes or the whole pipeline stops. width is re-read at admission so
@@ -47,10 +46,10 @@ def consume_downloads(jobs, prepare, consume, *, cancel_event, check, width, max
     """
     return _consume_downloads(jobs, prepare, consume, cancel_event=cancel_event,
                               check=check, width=width, maximum=maximum,
-                              stop=_Cancellation(cancel_event), streaming=False)
+                              stop=_Cancellation(cancel_event))
 
 
-def stream_downloads(groups, resolve, expand, prepare, consume, *, cancel_event, check, width, detail_width):
+def stream_downloads(groups, resolve, expand, prepare, consume, *, cancel_event, check, width, detail_width, maximum=4):
     """Two detail workers feed bounded transfers as each artwork becomes ready."""
     stop = _Cancellation(cancel_event)
     pending = {}
@@ -76,16 +75,16 @@ def stream_downloads(groups, resolve, expand, prepare, consume, *, cancel_event,
                 yield from expand(index, ready.result(), stop)
         try:
             return _consume_downloads(jobs(), prepare, consume, cancel_event=cancel_event,
-                                      check=check, width=width, maximum=4,
-                                      stop=stop, streaming=True)
+                                      check=check, width=width, maximum=maximum,
+                                      stop=stop)
         finally:
             stop.set()
             for future in pending:
                 future.cancel()
 
 
-def _consume_downloads(jobs, prepare, consume, *, cancel_event, check, width, maximum, stop, streaming):
-    pending = deque()
+def _consume_downloads(jobs, prepare, consume, *, cancel_event, check, width, maximum, stop):
+    pending = []
     animations = set()
     deferred = None
     failures = []
@@ -125,13 +124,13 @@ def _consume_downloads(jobs, prepare, consume, *, cancel_event, check, width, ma
                                 break
                             if job is WAIT_FOR_INPUT:
                                 break
-                            if streaming and job.animation and len(animations) >= 2:
+                            if job.animation and len(animations) >= 2:
                                 deferred = job
                                 break
                             deferred = None
                             future = pool.submit(copy_context().run, prepare_owned, job)
                             pending.append(future)
-                            if streaming and job.animation:
+                            if job.animation:
                                 animations.add(future)
                             peak = max(peak, len(pending))
                         if not pending:
@@ -139,24 +138,12 @@ def _consume_downloads(jobs, prepare, consume, *, cancel_event, check, width, ma
                                 break
                             stop.wait(.02)
                             continue
-                        if streaming:
-                            future = next((future for future in pending if future.done()), None)
-                            if future is None:
-                                stop.wait(.02)
-                                continue
-                            pending.remove(future)
-                        else:
-                            future = pending.popleft()
-                        while True:
-                            check(stop)
-                            try:
-                                value, stack = future.result(timeout=.05)
-                                break
-                            except TimeoutError:
-                                # A transfer can itself raise TimeoutError.
-                                if future.done():
-                                    value, stack = future.result()
-                                    break
+                        future = next((future for future in pending if future.done()), None)
+                        if future is None:
+                            stop.wait(.02)
+                            continue
+                        pending.remove(future)
+                        value, stack = future.result()
                         try:
                             check(stop)
                             consume(value, stop)

@@ -19,7 +19,10 @@ from pixiv_adapter import PixivPolicyError
 from download_feedback import DownloadFeedback
 from request_rhythm import RequestRhythm
 from runtime_identity import named_mutex
-from shared_request_budget import ReadPriority, RequestDeferredError, SharedRequestBudget, priority_value, retry_after_seconds
+from shared_request_budget import (
+    DOWNLOAD_SLOT_LIMITS, ReadPriority, RequestDeferredError, SharedRequestBudget,
+    priority_value, retry_after_seconds, slot_deadline,
+)
 
 
 REQUEST_PRIORITY = ContextVar("pixiv_request_priority", default=0)
@@ -76,9 +79,9 @@ class RequestCoordinator:
     # Each tuple holds concurrency and the base/span of sustained timing.
     # Normal foreground requests can also use the bounded burst allowance.
     PROFILES = {
-        "safe": {"api": (1, 1.5, 1.0), "image": (1, .35, .35), "download": (1, .35, .35)},
-        "normal": {"api": (2, .20, .15), "image": (2, .08, .08), "download": (2, .08, .08)},
-        "fast": {"api": (2, .20, .15), "image": (2, .08, .08), "download": (4, .04, .04)},
+        "safe": {"api": (1, 1.5, 1.0), "image": (1, .35, .35), "download": (DOWNLOAD_SLOT_LIMITS["safe"], .35, .35)},
+        "normal": {"api": (2, .20, .15), "image": (2, .08, .08), "download": (DOWNLOAD_SLOT_LIMITS["normal"], .08, .08)},
+        "fast": {"api": (2, .20, .15), "image": (2, .08, .08), "download": (DOWNLOAD_SLOT_LIMITS["fast"], .04, .04)},
     }
 
     def __init__(self, path: Path, *, shared: SharedRequestBudget | None = None):
@@ -100,6 +103,7 @@ class RequestCoordinator:
         self._refill_interval = {"api": .275, "image": .12}
         self._rhythm = RequestRhythm()
         self._feedback = DownloadFeedback()
+        self._archive_feedback = DownloadFeedback()
         self._backoff = 0
         self._last_failure = 0.0
         self._successes = 0
@@ -125,8 +129,7 @@ class RequestCoordinator:
         if self._cooldown > time.monotonic():
             self._backoff = 1
             self._last_failure = time.monotonic()
-        self._feedback.reset(initial=2 if self._mode == "fast" else 1,
-                             maximum=self.PROFILES[self._mode]["download"][0])
+        self._reset_download_feedback()
         for lane in self._refill_interval:
             _, interval, jitter = self.PROFILES[self._mode][lane]
             self._refill_interval[lane] = interval + jitter / 2
@@ -219,8 +222,7 @@ class RequestCoordinator:
                 self._refill_interval[lane] = interval + jitter / 2
             self._condition.notify_all()
             if previous != mode:
-                self._feedback.reset(initial=2 if mode == "fast" else 1,
-                                     maximum=self.PROFILES[mode]["download"][0])
+                self._reset_download_feedback()
         return self.snapshot()
 
     def snapshot(self):
@@ -233,10 +235,19 @@ class RequestCoordinator:
                     "backoffLevel": self._backoff, "activity": self._rhythm.phase, "shared": shared,
                     "downloadFeedback": self._feedback.snapshot(), "downloadWidth": self.download_width()}
 
-    def download_width(self):
+    def _reset_download_feedback(self):
+        initial = 2 if self._mode == "fast" else 1
+        maximum = self.PROFILES[self._mode]["download"][0]
+        self._feedback.reset(initial=initial, maximum=maximum)
+        self._archive_feedback.reset(initial=initial, maximum=min(2, maximum))
+
+    def download_width(self, *, archive=False):
         with self._condition:
             maximum = self.PROFILES[self._mode]["download"][0]
-            return min(self._feedback.width, max(1, maximum // (2 ** self._backoff)))
+            feedback = self._archive_feedback if archive else self._feedback
+            if archive:
+                maximum = min(2, maximum)
+            return min(feedback.width, max(1, maximum // (2 ** self._backoff)))
 
     def detail_width(self):
         with self._condition:
@@ -246,12 +257,14 @@ class RequestCoordinator:
         with self._condition:
             if self._mode != "fast" or self._backoff >= 2:
                 return 0
-            return 1 if self._backoff else min(2, self._feedback.width)
+            return 1 if self._backoff else self._archive_feedback.width
 
     def start_download_sample(self, route, *, archive=False):
         with self._condition:
             maximum = self.PROFILES[self._mode]["download"][0]
-            return self._feedback.start((route, archive), maximum=min(2, maximum) if archive else maximum)
+            if archive:
+                return self._archive_feedback.start(route, maximum=min(2, maximum))
+            return self._feedback.start(route, maximum=maximum)
 
     def finish_download_sample(self, sample, success):
         if sample is not None:
@@ -283,6 +296,7 @@ class RequestCoordinator:
 
     def _failure_locked(self):
         self._feedback.penalize()
+        self._archive_feedback.penalize()
         self._backoff = min(2, self._backoff + 1)
         self._last_failure = time.monotonic()
         self._successes = 0
@@ -409,17 +423,18 @@ class RequestCoordinator:
                 queue.remove(ticket)
                 self._condition.notify_all()
 
-    def _slot_limit(self, lane):
+    def _slot_limit(self, lane, archive):
+        if lane == "download":
+            return self.download_width(archive=archive)
         maximum, _, _ = self.PROFILES[self._mode][lane]
-        maximum = max(1, maximum // (2 ** self._backoff))
-        return min(maximum, self._feedback.width) if lane == "download" else maximum
+        return max(1, maximum // (2 ** self._backoff))
 
     @contextmanager
-    def slot(self, image_only: bool, check, *, download: bool = False, priority: int | ReadPriority = 0):
+    def slot(self, image_only: bool, check, *, download: bool = False, archive: bool = False, priority: int | ReadPriority = 0):
         lane = "download" if image_only and download else "image" if image_only else "api"
         ticket = _Ticket(priority, time.monotonic())
         acquired = False
-        deadline = time.monotonic() + 15
+        deadline = slot_deadline(lane, ticket.created)
         with self._condition:
             queue = self._queues[lane]
             if len(queue) >= 64:
@@ -433,7 +448,7 @@ class RequestCoordinator:
                     now = time.monotonic()
                     if now >= deadline:
                         raise RequestDeferredError("request_queue", 2)
-                    maximum = self._slot_limit(lane)
+                    maximum = self._slot_limit(lane, archive)
                     if self._first(queue, now) is ticket and self._active[lane] < maximum:
                         queue.remove(ticket)
                         self._active[lane] += 1
@@ -452,10 +467,11 @@ class RequestCoordinator:
             else:
                 def current_maximum():
                     with self._condition:
-                        return self._slot_limit(lane)
+                        return self._slot_limit(lane, archive)
 
                 with self._shared.slot(lane, lambda: self._check_shared_state(check, priority),
-                                       priority=priority, maximum=current_maximum):
+                                       priority=priority, maximum=current_maximum,
+                                       deadline=deadline if lane == "download" else None):
                     yield
         finally:
             with self._condition:

@@ -13,7 +13,9 @@ import time
 import urllib.error
 import urllib.request
 
-_GLOBAL_CONNECTION_SLOTS = threading.BoundedSemaphore(8)
+# Eight download transfers, two previews and two metadata requests.
+PIXIV_HTTP_CLIENTS = 12
+_GLOBAL_CONNECTION_SLOTS = threading.BoundedSemaphore(PIXIV_HTTP_CLIENTS)
 _NETWORK_ERRNOS = {errno.ECONNRESET, errno.ECONNABORTED, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ETIMEDOUT, errno.EPIPE}
 
 @dataclass(frozen=True)

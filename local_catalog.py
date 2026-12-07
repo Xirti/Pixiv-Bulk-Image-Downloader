@@ -18,6 +18,10 @@ class StaleArtifactError(OSError):
     """The indexed regular file has been replaced by another object."""
 
 
+class CatalogSchemaError(ValueError):
+    """The local download index was written in an unsupported format."""
+
+
 def artifact_file_state(path: Path, checked_directories: set[Path] | None = None) -> dict:
     """Snapshot a regular artifact without following directory or file links."""
     path = Path(os.path.abspath(path))
@@ -52,7 +56,7 @@ class LocalCatalog:
             with connection:
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
                 if version not in {0, 1}:
-                    raise ValueError("unsupported catalog schema")
+                    raise CatalogSchemaError("unsupported catalog schema")
                 if version == 0:
                     connection.execute("""CREATE TABLE IF NOT EXISTS artifacts (
                         artwork TEXT NOT NULL, page INTEGER NOT NULL, quality TEXT NOT NULL,
@@ -116,16 +120,18 @@ class LocalCatalog:
 
     def existing_files(self, artwork: str, pages: list[int], quality: str, format: str,
                        directory: Path) -> dict[int, list[Path]]:
-        if not self.path.exists():
+        if not pages or not self.path.exists():
             return {}
         directory_key = self._directory(directory)
+        placeholders = ",".join("?" for _ in pages)
         with self._lock, self._connection() as connection:
-            rows = connection.execute("SELECT page,files FROM artifacts WHERE artwork=? AND quality=? AND format=? AND directory=?",
-                                      (str(artwork), quality, format, directory_key)).fetchall()
-        wanted, present = set(pages), {}
+            rows = connection.execute(
+                f"SELECT page,files FROM artifacts WHERE artwork=? AND page IN ({placeholders})"
+                " AND quality=? AND format=? AND directory=? ORDER BY page",
+                (str(artwork), *pages, quality, format, directory_key),
+            ).fetchall()
+        present = {}
         for page, encoded in rows:
-            if page not in wanted:
-                continue
             files = self._decode_files(encoded)
             if (all(Path(self._directory(Path(file["path"]))).is_relative_to(directory_key) for file in files)
                     and self._present(files)):
