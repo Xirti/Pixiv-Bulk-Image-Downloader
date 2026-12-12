@@ -39,7 +39,6 @@ from itertools import islice
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from typing import BinaryIO
-from zipfile import BadZipFile, ZipFile
 
 from auth_store import (
     SessionRevision,
@@ -54,30 +53,49 @@ from auth_store import (
 from folder_picker import select_folder
 from login_context import load_login_context, parse_login_context, save_login_context
 from download_execution import DownloadExecutionBusy, begin_download_publication
-from download_naming import NamingRule, artwork_file_stem, validate_naming_rule
-from download_requests import DownloadRequestError, DownloadRequests, publication_receipt
+from download_media import image_extension, ugoira_zip_members, verify_download_image, verify_source_frames
+from download_naming import NamingRule, artwork_file_stem
+from download_batch import DownloadGroup, finish_download, select_download
+from download_plan import DownloadPlan
+from download_requests import DownloadRequestError, DownloadRequests, queued_download_result
 from download_admission import DownloadAdmission
 from http_routes import POST_ROUTES, DESKTOP_AUTH_PATHS
 from file_publish import (
-    PublishedFileOwnership, PublishRollbackError, create_staged_file,
-    discard_staging, owned_staging_batch, publish_staged_files,
+    PublishedFileOwnership, create_staged_file, owned_staging_batch,
+    publish_staged_files,
     reject_reparse_components, secure_staging_directory,
 )
-from download_pipeline import DownloadAhead, DownloadSource, consume_downloads, stream_downloads
+from download_pipeline import DownloadAhead, consume_downloads, stream_downloads
 from download_history import DownloadHistory, history_path
-from local_catalog import CatalogSchemaError, LocalCatalog
-from workspace_store import BasketRevisionConflict, TaskConflictError, TaskCapacityError, WorkspaceCapacityError, WorkspaceStore, account_scope
+from local_catalog import LocalCatalog
+from workspace_store import BasketRevisionConflict, TaskConflictError, TaskCapacityError, WorkspaceCapacityError, WorkspaceStore, account_scope, queued_download_request
 from preview_resources import PreviewBusyError, PreviewCancelledError, PreviewResources
 from read_scope import ReadScopes, read_priority
-from ugoira_export import MAX_ARCHIVE_BYTES as MAX_UGOIRA_BYTES, MAX_EXPANDED_BYTES as MAX_UGOIRA_TEMP_BYTES, UgoiraCancelledError, UgoiraExportError, export_formats, export_ugoira, require_mp4_encoder
-from request_coordinator import REQUEST_PRIORITY, RequestCoordinator, RequestDeferredError, RequestBlockedError, TrackedReadEvent, authentication_recovery
+from ugoira_export import (
+    MAX_ARCHIVE_BYTES as MAX_UGOIRA_BYTES, MAX_EXPANDED_BYTES as MAX_UGOIRA_TEMP_BYTES,
+    UgoiraCancelledError, UgoiraExportError, export_formats, export_ugoira, require_mp4_encoder,
+)
+from request_coordinator import REQUEST_PRIORITY, RequestCoordinator, RequestDeferredError, RequestBlockedError, authentication_recovery
 from browser_transport import BrowserTransport
 from browser_profile import load_browser_profile
 from shared_request_budget import ANIMATION_DOWNLOAD_SECONDS, MAX_DOWNLOAD_SLOTS, SharedRequestBudget, priority_value
 from network_config import normalize_loopback_proxy, StrictLoopbackProxyHandler
 from network_transport import PIXIV_HTTP_CLIENTS, PooledOpener, classify_network_error
-from pixiv_adapter import ArtworkRatingError, ArtworkVisibilityError, PixivPolicyError, build_download_context, build_search_url, build_ugoira_meta_url, build_user_profile_all_url, build_user_profile_works_url, build_user_search_url, is_allowed_pixiv_url, matches_tag_groups, normalize_detail, normalize_search_item, publication_date, publication_day_upper_bound, publication_timestamp, resolve_download_target, resolve_web_path, search_response_block, should_retry_status, valid_pixiv_id
-from search_service import SearchDateRange, SearchResultIndex, SearchInputError, SearchPageCache, build_result_page_rows, build_search_tag_groups, parse_search_date_range, parse_search_query, parse_search_tags, plan_download_chunks, prefetch_item_count, resolve_source_modes, result_window_trim_count
+from pixiv_adapter import (
+    ArtworkRatingError, ArtworkVisibilityError, PixivPolicyError, build_download_context,
+    build_search_url, build_ugoira_meta_url, build_user_profile_all_url, build_user_profile_works_url,
+    build_user_search_url, is_allowed_pixiv_url, matches_tag_groups, normalize_detail,
+    normalize_search_item, publication_date, publication_day_upper_bound, publication_timestamp,
+    resolve_web_path, search_response_block, should_retry_status, valid_pixiv_id,
+)
+from search_requests import (
+    MAX_TRACKED_SEARCH_REQUESTS, PENDING_READ_PROMOTIONS, SEARCH_CANCELLED,
+    SEARCH_CANCEL_TOMBSTONE_SECONDS, SEARCH_REQUESTS, SearchCancelledError,
+    SearchRequestConflictError, SearchRequestLimitError, cancel_all_search_requests,
+    cancel_search_request, parse_search_request_id, parse_search_snapshot_id, promote_read_request,
+    register_search_request, release_search_request, search_request_publication, track_search_request,
+)
+from search_service import SearchDateRange, SearchResultIndex, SearchInputError, SearchPageCache, build_result_page_rows, build_search_tag_groups, parse_search_date_range, parse_search_query, parse_search_tags, prefetch_item_count, resolve_source_modes, result_window_trim_count
 from version import __version__
 
 from runtime_identity import CODE_GENERATION_FILES, compute_code_generation
@@ -91,7 +109,7 @@ from pixiv_account import AccountError, ACCOUNT_REQUEST_CHECK
 from auth_method import AuthMethod
 from pixiv_app_gallery import AppGallery, number as app_number, validate_app_artwork
 from pixiv_read_trace import TRACE_PID, trace_artwork_rows
-from cloud_state import CloudState, ScanConflictError, validate_preferences
+from cloud_state import CloudState, NamingConflictError, ScanConflictError, validate_preferences
 from cloud_actions import CloudActions, CloudActionError, validate_target, validate_intent
 from web_cloud import WebCloudTransport, WebDisplaySettings
 from source_search import SourceSearch, SourceSearchError, MAX_UPLOAD
@@ -103,8 +121,6 @@ WEB = ROOT / "web"
 DOWNLOADS = ROOT / "downloads"
 DOWNLOADS.mkdir(exist_ok=True)
 LOGIN_CONTEXT = load_login_context(history_path().with_name("login-context.json"))
-DOWNLOAD_CHUNK_ARTWORKS = 20
-DOWNLOAD_CHUNK_PAGES = 200
 MAX_HISTORY_REQUESTS = 24
 MAX_HISTORY_SECONDS = 45.0
 MAX_USER_SEARCH_REQUESTS = 8
@@ -122,8 +138,6 @@ MAX_AUTHOR_RESOLUTION_CACHE = 64
 AUTHOR_RESOLUTION_TTL_SECONDS = 5 * 60.0
 MAX_IMAGE_TOKENS = 4096
 MAX_PIXIV_CACHE_ITEMS = 256
-MAX_TRACKED_SEARCH_REQUESTS = 64
-SEARCH_CANCEL_TOMBSTONE_SECONDS = 120.0
 MAX_ACTIVE_DOWNLOAD_TASKS = 2
 PROTOCOL_VERSION = 5
 APPLICATION_ID = "MOKU.PixivTagGallery"
@@ -317,10 +331,6 @@ SEARCH_SESSION_LOCKS: weakref.WeakValueDictionary[tuple, threading.Lock] = weakr
 SEARCH_SESSION_LOCKS_GUARD = threading.RLock()
 AUTHOR_RESOLUTION_CACHE: OrderedDict[str, tuple[float, str, str]] = OrderedDict()
 AUTHOR_RESOLUTION_CACHE_LOCK = threading.Lock()
-SEARCH_REQUESTS: dict[str, TrackedReadEvent] = {}
-SEARCH_CANCELLED: OrderedDict[str, float] = OrderedDict()
-SEARCH_REQUESTS_LOCK = threading.Lock()
-PENDING_READ_PROMOTIONS: OrderedDict[str, float] = OrderedDict()
 AUTHORIZATION_GENERATION = 0
 SHARED_LOGOUT = SessionRevision(session_revision_path())
 SHARED_WEB_SESSION = SessionRevision(SHARED_LOGOUT.path.with_name("pixiv-web-session-revision"),
@@ -344,120 +354,8 @@ class AuthorizationRevokedError(PixivPolicyError):
     pass
 
 
-class SearchCancelledError(RuntimeError):
-    pass
-
-
-class SearchRequestConflictError(RuntimeError):
-    pass
-
-
-class SearchRequestLimitError(RuntimeError):
-    pass
-
-
-def parse_search_request_id(value: object, *, required: bool = False) -> str:
-    request_id = str(value or "").strip()
-    if not request_id and not required:
-        return ""
-    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", request_id):
-        raise SearchInputError("搜索请求标识无效")
-    return request_id
-
-
-def parse_search_snapshot_id(value: object) -> str:
-    snapshot_id = str(value or "").strip()
-    if snapshot_id and not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", snapshot_id):
-        raise SearchInputError("搜索快照标识无效")
-    return snapshot_id
-
-
-def _prune_search_cancellations_locked(now: float) -> None:
-    while SEARCH_CANCELLED and next(iter(SEARCH_CANCELLED.values())) <= now:
-        SEARCH_CANCELLED.popitem(last=False)
-
-
-def _record_search_cancellation_locked(request_id: str, now: float) -> None:
-    SEARCH_CANCELLED[request_id] = now + SEARCH_CANCEL_TOMBSTONE_SECONDS
-    SEARCH_CANCELLED.move_to_end(request_id)
-
-
-def register_search_request(request_id: str) -> TrackedReadEvent:
-    clean = parse_search_request_id(request_id, required=True)
-    with SEARCH_REQUESTS_LOCK:
-        now = time.monotonic()
-        _prune_search_cancellations_locked(now)
-        if clean in SEARCH_CANCELLED:
-            raise SearchCancelledError("搜索已取消")
-        if clean in SEARCH_REQUESTS:
-            raise SearchRequestConflictError("搜索请求标识正在使用")
-        if len(SEARCH_REQUESTS) >= MAX_TRACKED_SEARCH_REQUESTS:
-            raise SearchRequestLimitError("同时进行的搜索过多，请先停止正在运行的搜索")
-        event = TrackedReadEvent()
-        if PENDING_READ_PROMOTIONS.pop(clean, 0) > now:
-            event.priority.promote()
-        SEARCH_REQUESTS[clean] = event
-        return event
-
-
-def cancel_search_request(request_id: object) -> bool:
-    clean = parse_search_request_id(request_id, required=True)
-    with SEARCH_REQUESTS_LOCK:
-        now = time.monotonic()
-        _prune_search_cancellations_locked(now)
-        PENDING_READ_PROMOTIONS.pop(clean, None)
-        _record_search_cancellation_locked(clean, now)
-        event = SEARCH_REQUESTS.get(clean)
-        if event is not None:
-            event.set()
-        return event is not None
-
-
-def promote_read_request(request_id: object) -> None:
-    clean = parse_search_request_id(request_id, required=True)
-    with SEARCH_REQUESTS_LOCK:
-        now = time.monotonic()
-        _prune_search_cancellations_locked(now)
-        if clean in SEARCH_CANCELLED:
-            return
-        event = SEARCH_REQUESTS.get(clean)
-        if event is not None:
-            if not event.is_set():
-                event.priority.promote()
-            return
-        # GET and POST travel independently. Retain a bounded early signal.
-        PENDING_READ_PROMOTIONS.pop(clean, None)
-        PENDING_READ_PROMOTIONS[clean] = now + SEARCH_CANCEL_TOMBSTONE_SECONDS
-        if len(PENDING_READ_PROMOTIONS) > MAX_TRACKED_SEARCH_REQUESTS:
-            PENDING_READ_PROMOTIONS.popitem(last=False)
-
-
-def release_search_request(request_id: str, event: threading.Event) -> None:
-    with SEARCH_REQUESTS_LOCK:
-        if SEARCH_REQUESTS.get(request_id) is event:
-            SEARCH_REQUESTS.pop(request_id, None)
-
-
-@contextmanager
 def tracked_search_request(request_id: str):
-    event = register_search_request(request_id) if request_id else None
-    try:
-        raise_if_search_cancelled(event)
-        yield event
-    finally:
-        if event is not None:
-            release_search_request(request_id, event)
-
-
-def cancel_all_search_requests() -> None:
-    with SEARCH_REQUESTS_LOCK:
-        now = time.monotonic()
-        _prune_search_cancellations_locked(now)
-        for request_id, event in SEARCH_REQUESTS.items():
-            event.set()
-            _record_search_cancellation_locked(request_id, now)
-        SEARCH_REQUESTS.clear()
-        PENDING_READ_PROMOTIONS.clear()
+    return track_search_request(request_id, raise_if_search_cancelled)
 
 
 def raise_if_search_cancelled(cancel_event: threading.Event | None) -> None:
@@ -888,7 +786,7 @@ def connect_authorized_session(value: str, *, remember: bool, expected_generatio
     if cookie_owner and cookie_owner[1] != owner:
         raise AccountError("identity_mismatch", "官网账号与登录会话不一致，请重新登录")
     global LOCAL_WEB_SESSION_REVISION
-    with credential_publication(), SEARCH_REQUESTS_LOCK:
+    with credential_publication(), search_request_publication():
         raise_if_search_cancelled(cancel_event)
         if BACKEND_STOP.is_set():
             raise AuthorizationRevokedError("应用正在退出，请重新打开")
@@ -959,7 +857,7 @@ def read_authorization_snapshot() -> tuple[bool, int | None, int]:
 
 
 READ_SCOPES = ReadScopes(
-    track=lambda request_id: tracked_search_request(request_id),
+    track=tracked_search_request,
     capture_identity=lambda: read_authorization_snapshot(),
     check_current=lambda event, generation, epoch: assert_read_current(event, generation, epoch),
 )
@@ -3102,25 +3000,8 @@ def _fetch_pixiv_detail(
                                 browsing_generation=browsing, publication=publication)
 
 
-UGOIRA_ZIP_MAGIC = b"PK\x03\x04"
-
-
 class UgoiraSourceChangedError(PixivPolicyError):
     pass
-
-
-def ugoira_zip_members(source: BinaryIO) -> set[str]:
-    if source.read(4) != UGOIRA_ZIP_MAGIC:
-        raise PixivPolicyError("Pixiv 动图数据不是有效的 ZIP")
-    try:
-        with ZipFile(source) as archive:
-            names = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
-    except BadZipFile as exc:
-        raise PixivPolicyError("Pixiv 动图数据不是有效的 ZIP") from exc
-    entries = set(names)
-    if len(names) != len(entries):
-        raise PixivPolicyError("Pixiv 动图 ZIP 包含重名文件")
-    return entries
 
 
 def pixiv_ugoira_meta(
@@ -3185,21 +3066,6 @@ def _fetch_ugoira_meta(artwork_id, authorization_epoch, cancel_event, *, timeout
             for frame in frames
         ],
     }
-
-
-IMAGE_EXTENSIONS = {
-    "image/jpeg": "jpg",
-    "image/png": "png",
-    "image/gif": "gif",
-    "image/webp": "webp",
-}
-
-
-def image_extension(content_type: str) -> str:
-    extension = IMAGE_EXTENSIONS.get(str(content_type or "").split(";", 1)[0].strip().lower())
-    if not extension:
-        raise PixivPolicyError("不支持的图片格式")
-    return extension
 
 
 class RequestInputError(ValueError):
@@ -3351,9 +3217,9 @@ def _download_ugoira_source(
 
 def _stage_ugoira_source(
     item: dict, folder: Path, staging_root: Path, source: BinaryIO, meta: dict, zip_url: str,
-    *, authorization_epoch: int | None, ugoira_format: str,
+    *, staged: list[PublishedFileOwnership], authorization_epoch: int | None, ugoira_format: str,
     cancel_event: threading.Event | None, naming_rule: NamingRule | None = None,
-) -> list[PublishedFileOwnership]:
+) -> None:
     artwork_id = str(item.get("id") or "")
     stem = artwork_file_stem(item, None, naming_rule)
     if ugoira_format != "source":
@@ -3372,107 +3238,41 @@ def _stage_ugoira_source(
             if item.get("restriction") in RESTRICTED_CONTENT and authorization_epoch is not None:
                 assert_authorization_generation(authorization_epoch)
             converted.seek(0)
-            with owned_staging_batch() as staged:
-                staged.append(create_staged_file(staging_root, folder / f"{stem}.{ugoira_format}", converted))
-                return staged
+            staged.append(create_staged_file(staging_root, folder / f"{stem}.{ugoira_format}", converted))
+        return
+    verify_source_frames(source, lambda: raise_if_search_cancelled(cancel_event))
     manifest = json.dumps(
         {"mime": meta["mime"], "frames": meta["frames"], "source": zip_url},
         ensure_ascii=False, indent=2,
     ).encode("utf-8")
-    with owned_staging_batch() as staged:
-        archive = create_staged_file(staging_root, folder / f"{stem}.zip", source)
-        staged.append(archive)
-        archive.frames = create_staged_file(staging_root, folder / f"{stem}.frames.json", manifest)
-        staged.append(archive.frames)
-        return staged
-
-
-def stage_ugoira_zip(
-    item: dict, quality: str, folder: Path, staging_root: Path,
-    *, authorization_epoch: int | None = None, ugoira_format: str = "source",
-    cancel_event: threading.Event | None = None,
-) -> list[PublishedFileOwnership]:
-    with _download_ugoira_source(
-        item, quality, staging_root, authorization_epoch=authorization_epoch,
-        ugoira_format=ugoira_format, cancel_event=cancel_event,
-    ) as (source, meta, zip_url):
-        return _stage_ugoira_source(
-            item, folder, staging_root, source, meta, zip_url,
-            authorization_epoch=authorization_epoch, ugoira_format=ugoira_format,
-            cancel_event=cancel_event,
-        )
-
-
-def stage_artwork_pages(
-    detail: ArtworkDetail, selected_pages: list[int], quality: str, save_root: Path,
-    create_folder: bool, staging_root: Path, *, download_context: dict | None = None,
-    group_artwork: bool = False,
-    ugoira_format: str = "source",
-    cancel_event: threading.Event | None = None,
-    naming_rule: NamingRule | None = None,
-) -> list[PublishedFileOwnership]:
-    with owned_staging_batch() as staged:
-        stage_artwork_groups(
-            [(detail, selected_pages)], quality, save_root,
-            create_folder, staging_root, staged, download_context=download_context,
-            group_artwork=group_artwork, ugoira_format=ugoira_format,
-            cancel_event=cancel_event, naming_rule=naming_rule,
-        )
-        return staged
+    archive = create_staged_file(staging_root, folder / f"{stem}.zip", source)
+    staged.append(archive)
+    archive.frames = create_staged_file(staging_root, folder / f"{stem}.frames.json", manifest)
+    staged.append(archive.frames)
 
 
 def stage_artwork_groups(
-    groups: Iterable[tuple],
-    quality: str, save_root: Path, create_folder: bool, staging_root: Path,
-    staged: list[PublishedFileOwnership], *, download_context: dict | None,
-    group_artwork: bool, ugoira_format: str,
-    cancel_event: threading.Event | None,
-    naming_rule: NamingRule | None = None,
-    lookahead: Callable[[], None] | None = None,
-    resolve: Callable | None = None,
-    select: Callable | None = None,
-) -> dict[str, int]:
-    """Use the active mode to stage sources; publish in selection order."""
-    if resolve is None:
-        groups = list(groups)
-    counts: dict[str, int] = {}
-    files_by_order = {}
+    plan: DownloadPlan, staging_root: Path, staged: list[PublishedFileOwnership], *,
+    resolve: Callable, cancel_event: threading.Event | None, lookahead: Callable[[], None] | None,
+) -> list[DownloadGroup]:
+    """Prepare sources concurrently and order the staged files in selection order."""
+    selected: dict[int, DownloadGroup] = {}
 
-    def expand(index, group, stop):
-        if select is not None:
-            group = select(index, group, stop)
-        if group is None:
-            return
-        detail, pages = group
-        item = detail.item
-        artwork_id = str(item.get("id") or "")
-        if not pages or any(page < 0 or page >= len(detail.download_urls) for page in pages):
-            raise PixivPolicyError("图片页码超出范围")
-        folder = resolve_download_target(
-            save_root, str(item.get("title") or ""), artwork_id, create_folder,
-            context=download_context, group_artwork=group_artwork,
-        )
-        if item.get("workType") == "ugoira":
-            yield DownloadSource((index, 0), (detail, None, folder, ""), True)
-        else:
-            urls = [detail.download_urls[page][quality] for page in pages]
-            if not all(urls):
-                raise PixivPolicyError("所选图片缺少对应清晰度的来源")
-            for ordinal, (page, url) in enumerate(zip(pages, urls, strict=True)):
-                yield DownloadSource((index, ordinal), (detail, page, folder, url), False)
-
-    def jobs():
-        for index, group in enumerate(groups):
-            yield from expand(index, group, cancel_event)
+    def expand(index, detail, stop):
+        raise_if_search_cancelled(stop)
+        group = select_download(plan, detail, LOCAL_CATALOG)
+        selected[index] = group
+        yield from group.sources(index, plan.quality)
 
     @contextmanager
     def prepare(job, stop):
-        detail, page, folder, remote = job.payload
+        group, page, remote = job.payload
+        detail = group.detail
         detail.check_download()
         if page is None:
             with _download_ugoira_source(
-                detail.item, quality, staging_root, authorization_epoch=detail.authorization_epoch,
-                ugoira_format=ugoira_format, cancel_event=stop,
+                detail.item, plan.quality, staging_root, authorization_epoch=detail.authorization_epoch,
+                ugoira_format=group.output_format, cancel_event=stop,
             ) as animation:
                 yield job, animation
         else:
@@ -3482,106 +3282,63 @@ def stage_artwork_groups(
                     timeout=60, max_duration=180, download=True,
                 )
                 extension = image_extension(content_type)
-                source.seek(0)
+                verify_download_image(source, extension, check=lambda: raise_if_search_cancelled(stop))
                 yield job, (source, extension)
 
     def consume(prepared, stop):
         job, source_data = prepared
-        detail, page, folder, _ = job.payload
+        group, page, _ = job.payload
+        detail = group.detail
         detail.check_download()
-        item = detail.item
-        artwork_id = str(item["id"])
+        # The consumer is serial. Register each handle immediately, including
+        # the first file of a pair if writing the companion fails.
+        first = len(staged)
         if page is None:
             source, meta, zip_url = source_data
             if lookahead is not None:
                 lookahead()
-            files = _stage_ugoira_source(
-                item, folder, staging_root, source, meta, zip_url,
-                authorization_epoch=detail.authorization_epoch, ugoira_format=ugoira_format,
-                cancel_event=stop, naming_rule=naming_rule,
+            _stage_ugoira_source(
+                detail.item, group.directory, staging_root, source, meta, zip_url,
+                staged=staged, authorization_epoch=detail.authorization_epoch, ugoira_format=group.output_format,
+                cancel_event=stop, naming_rule=plan.naming_rule,
             )
         else:
             source, extension = source_data
-            stem = artwork_file_stem(item, page, naming_rule)
-            files = [create_staged_file(staging_root, folder / f"{stem}.{extension}", source)]
-        completed.extend(files)
-        files_by_order[job.order] = files
-        counts[artwork_id] = counts.get(artwork_id, 0) + len(files)
+            stem = artwork_file_stem(detail.item, page, plan.naming_rule)
+            staged.append(create_staged_file(staging_root, group.directory / f"{stem}.{extension}", source))
+        group.staged[job.order[1]] = staged[first:]
 
-    with owned_staging_batch() as completed:
-        if resolve is not None:
-            metrics = stream_downloads(
-                groups, resolve, expand, prepare, consume, cancel_event=cancel_event,
-                check=raise_if_search_cancelled, width=REQUEST_COORDINATOR.download_width,
-                detail_width=REQUEST_COORDINATOR.detail_width, maximum=MAX_DOWNLOAD_SLOTS,
-            )
-        else:
-            metrics = consume_downloads(
-                jobs(), prepare, consume, cancel_event=cancel_event,
-                check=raise_if_search_cancelled, width=REQUEST_COORDINATOR.download_width,
-                maximum=2 if any(detail.item.get("workType") == "ugoira" for detail, _ in groups) else MAX_DOWNLOAD_SLOTS,
-            )
-        ordered = [file for key in sorted(files_by_order) for file in files_by_order[key]]
-        staged.extend(ordered)
+    if len(plan.groups) == 1:
+        # No need for a second pool when there is only one detail to resolve.
+        detail = resolve(next(iter(plan.groups)), cancel_event)
+        metrics = consume_downloads(
+            expand(0, detail, cancel_event), prepare, consume, cancel_event=cancel_event,
+            check=raise_if_search_cancelled, width=REQUEST_COORDINATOR.download_width,
+            maximum=MAX_DOWNLOAD_SLOTS,
+        )
+    else:
+        metrics = stream_downloads(
+            plan.groups, resolve, expand, prepare, consume, cancel_event=cancel_event,
+            check=raise_if_search_cancelled, width=REQUEST_COORDINATOR.download_width,
+            detail_width=REQUEST_COORDINATOR.detail_width, maximum=MAX_DOWNLOAD_SLOTS,
+        )
+    groups = [selected[index] for index in range(len(plan.groups))]
+    staged[:] = [file for group in groups for file in group.files]
     HTTP_LOG.info("download pipeline sources=%d peak=%d seconds=%.3f",
                   metrics["sources"], metrics["peakSources"], metrics["seconds"])
-    return counts
-
-
-def _stage_and_publish_download(
-    save_root: Path,
-    *,
-    prefix: str,
-    stage: Callable[[Path, list[PublishedFileOwnership]], None],
-    authorization_epochs: set[int] | None = None,
-    authorization_check: Callable[[], object] | None = None,
-    cancel_event: threading.Event | None = None,
-) -> tuple[list[str], bool]:
-    """Stage a complete request, then transfer the whole batch to publication."""
-    staging_context = secure_staging_directory(save_root, prefix=prefix)
-    with staging_context as staging_root:
-        with owned_staging_batch() as staged:
-            stage(staging_root, staged)
-            raise_if_search_cancelled(cancel_event)
-
-        def publish() -> list[str]:
-            # Calling the publisher transfers ownership of the complete batch,
-            # including entries it has not visited yet.
-            return publish_staged_files(
-                staging_root,
-                staged,
-                save_root=save_root,
-                staging_locked=True,
-                public_paths=True,
-                before_publish=lambda: begin_download_publication(lambda: raise_if_search_cancelled(cancel_event)),
-            )
-
-        if authorization_epochs or authorization_check:
-            # Keep the generation guard from the final validation through the
-            # local commit. Logout is linearized after a completed publish, or
-            # wins first and causes every staged restricted byte to be removed.
-            with ExitStack() as locks:
-                try:
-                    locks.enter_context(credential_publication())
-                    for epoch in authorization_epochs or ():
-                        assert_authorization_generation(epoch)
-                    if authorization_check:
-                        authorization_check()
-                except Exception as original:
-                    failures = discard_staging(staged)
-                    if failures:
-                        raise PublishRollbackError(
-                            f"授权撤销后有 {failures} 个暂存文件未能安全清理"
-                        ) from original
-                    raise
-                public_saved = publish()
-        else:
-            public_saved = publish()
-    return public_saved, staging_context.cleanup_pending
+    return groups
 
 
 class Handler(SimpleHTTPRequestHandler):
     request_body_timeout = 15.0
+    # The first parallel script and style requests otherwise each initialize
+    # the system MIME database (including the Windows registry).
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".js": "text/javascript",
+        ".css": "text/css",
+        ".ico": "image/x-icon",
+    }
 
     def setup(self):
         super().setup()
@@ -4000,6 +3757,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(payload, code)
         if isinstance(error, ScanConflictError):
             return self.send_json({"error": str(error), "errorKind": "scan_conflict"}, 409)
+        if isinstance(error, NamingConflictError):
+            return self.send_json({"error": str(error), "errorKind": "naming_conflict", "state": error.current}, 409)
         if isinstance(error, PixivPolicyError):
             return self.send_json(pixiv_error_payload("云端操作", error), 502)
         if isinstance(error, ValueError):
@@ -4047,11 +3806,15 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             if action == "settings":
                 changes = validate_preferences(data.get("settings"))
+                stamp = data.get("expectedNamingStamp")
+                if "expectedNamingStamp" in data and ("downloadNaming" not in changes
+                        or not isinstance(stamp, str) or not re.fullmatch(r"[0-9a-f]{64}", stamp)):
+                    raise ValueError("命名预设版本无效，请重新打开设置")
                 with SEARCH_SESSION_LOCKS_GUARD:
                     generation = authorization_generation()
                     if type(data.get("authorizationGeneration")) is not int or data["authorizationGeneration"] != generation:
                         raise AccountError("revoked", "账号已改变，请重新打开设置")
-                    settings = CLOUD_STATE.save_preferences_snapshot(workspace_scope(), changes)
+                    settings = CLOUD_STATE.save_preferences_snapshot(workspace_scope(), changes, expected_naming_stamp=stamp)
                 return self.send_json({**settings, "authorizationGeneration": generation})
             generation = self._cloud_generation(data)
             if action == "clear-cache":
@@ -4256,7 +4019,10 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _post_account_seen(self, data):
         author = data.get("author")
-        authors=data.get("authors")
+        authors = data.get("authors")
+        feed_scope = data.get("feedScope")
+        if "feedScope" in data and (feed_scope not in ("public", "private") or authors is None or "proofs" in data):
+            return self.send_json({"error": "新作查看范围无效"}, 400)
         if authors is not None:
             if not isinstance(authors,dict) or len(authors)>500:
                 return self.send_json({"error":"已读作者列表无效"},400)
@@ -4274,7 +4040,9 @@ class Handler(SimpleHTTPRequestHandler):
             generation = self._cloud_generation(data)
             owner, method = CLOUD.context(generation)
             with CLOUD.publication(generation, owner, method):
-                if authors is not None:
+                if feed_scope is not None:
+                    accepted = ACCOUNTS.visits.acknowledge(owner, authors, feed_scope=feed_scope)
+                elif authors is not None:
                     proofs = data.get("proofs", {})
                     if not isinstance(proofs, dict):
                         return self.send_json({"error":"已读回执无效"},400)
@@ -4286,7 +4054,7 @@ class Handler(SimpleHTTPRequestHandler):
                     ACCOUNTS.visits.mark_seen(owner, author)
                     accepted = {}
             assert_authorization_generation(generation)
-            if "proofs" in data:
+            if "proofs" in data or feed_scope is not None:
                 return self.send_json({"ok": True, "accepted": accepted})
             if authors and accepted.keys() != authors.keys():
                 return self.send_json({"error": "尚未核对所展示的作品，请重新读取页面"}, 409)
@@ -4667,9 +4435,10 @@ class Handler(SimpleHTTPRequestHandler):
             def validate_queued_download():
                 if data.get("queueId") is not None:
                     with SEARCH_SESSION_LOCKS_GUARD:
-                        queued = WORKSPACE_STORE.get_task(data["queueId"], owner_scope, head=3)
-                        if queued is None or data.get("requestId") != queued["remainingChunks"][0]["requestId"]:
-                            raise DownloadRequestError("任务进度已更新，请重新读取任务", 409)
+                        queued = WORKSPACE_STORE.get_task(data["queueId"], owner_scope, head=1)
+                        if not queued or queued_download_request(queued, queued["remainingChunks"][0], owner_scope) != (path, data):
+                            raise TaskConflictError("任务进度或参数已更新，请重新读取任务")
+                        return queued["remainingChunks"][0]["pageCount"]
 
             def download_result() -> tuple[dict, int]:
                 return DOWNLOAD_ADMISSION.run(
@@ -4686,23 +4455,30 @@ class Handler(SimpleHTTPRequestHandler):
                         authorized, epoch = validated_authorization()
                         owner_scope = workspace_scope()
                         self._download_authorization = (owner_scope, AUTHORIZATION_GENERATION, authorized, epoch)
+                        queued_pages = None
                         if data.get("queueId") is not None:
-                            if data.get("scope") != owner_scope or not WORKSPACE_STORE.has_task(data["queueId"], owner_scope):
+                            if data.get("scope") != owner_scope:
                                 return self.send_json({"error": "这项任务不属于当前账户，请重新确认下载"}, 403)
+                            # Reject mismatched requests before reserving their ID or replaying a receipt.
+                            queued_pages = validate_queued_download()
                             self._queued_task = (data["queueId"], data.get("requestId"))
                     registration = {"scope": str(epoch) if authorized else "public",
                                     "durable_scope": owner_scope, "output_root": DOWNLOADS}
                     if probe:
                         payload, status = DOWNLOAD_REQUESTS.probe(data.get("requestId"), path, data, **registration)
-                        if status == 204:
-                            payload, status = {"inactive": True}, 200
                     else:
                         payload, status = DOWNLOAD_REQUESTS.run(
                             data.get("requestId"), path, data, download_result,
                             cancel_event=self._download_cancel, **registration,
                         )
+                    if probe and status == 204:
+                        payload, status = {"inactive": True}, 200
+                    elif status == 200 and queued_pages is not None:
+                        payload = queued_download_result(payload, queued_pages)
             except SearchCancelledError:
                 payload, status = {"error": "下载已暂停，重新打开后可继续", "retryable": True}, 503
+            except TaskConflictError as exc:
+                payload, status = {"error": str(exc), "taskConflict": True}, 409
             except DownloadRequestError as exc:
                 payload, status = {"error": str(exc), "requestIdConflict": exc.status == 409}, exc.status
             except DownloadExecutionBusy as exc:
@@ -4944,14 +4720,9 @@ class Handler(SimpleHTTPRequestHandler):
             authorized, epoch = validated_authorization()
             if generation != AUTHORIZATION_GENERATION:
                 return self.send_json({"error": "Pixiv 账户状态已变更，请重新读取任务"}, 409)
-            # A queued writer validates the current head while owning its ID.
-            # A change of head also changes the revision checked by save/delete.
-            head = task["remainingChunks"][0]["requestId"]
-            with DOWNLOAD_REQUESTS.migration_guard(head) as available:
-                if available:
-                    payload, status = self._migrate_download_task(task, scope, str(epoch) if authorized else "public")
-                else:
-                    payload, status = {"pending": True, "requestId": head}, 202
+            payload, status = DOWNLOAD_REQUESTS.migrate_task(
+                task, scope=str(epoch) if authorized else "public", durable_scope=scope, output_root=DOWNLOADS,
+            )
             return self.send_json(payload, status)
         except DownloadRequestError as exc:
             return self.send_json({"error": str(exc)}, exc.status)
@@ -4963,54 +4734,6 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json({"error": "任务迁移数据无效，请重新读取任务"}, 400)
         except (OSError, sqlite3.Error):
             return self.send_json({"error": "无法核对旧任务进度"}, 500)
-
-    def _migrate_download_task(self, task: dict, scope: str, auth_scope: str) -> tuple[dict, int]:
-        updated = {**task, "remainingChunks": [], "chunkPolicy": "animation-artwork-v1"}
-        basket = {row["id"]: row["item"] for row in WORKSPACE_STORE.load(scope)["basket"]}
-        for chunk in task["remainingChunks"]:
-            single = task["kind"] == "single"
-            endpoint = task["taskOptions"]["endpoint"] if single else "/api/pixiv/batch-download"
-            body = ({**task["taskOptions"]["body"], "pages": chunk["groups"][0]["pages"]} if single
-                    else {**task["taskOptions"], "groups": chunk["groups"], "context": chunk["context"]})
-            body.update(requestId=chunk["requestId"], queueId=task["id"], scope=scope)
-            # 204 is a probe sentinel, never a successful download receipt.
-            result, status = DOWNLOAD_REQUESTS.probe(chunk["requestId"], endpoint, body,
-                                                    scope=auth_scope, durable_scope=scope,
-                                                    output_root=DOWNLOADS)
-            if status == 202:
-                return {"pending": True, "requestId": chunk["requestId"]}, 202
-            if status == 200:
-                updated["completedBatches"] += 1
-                updated["savedCount"] += result.get("pages", chunk["pageCount"])
-                updated["fileCount"] += len(result.get("saved", []))
-                updated["skippedCount"] += result.get("skippedPages", 0)
-                updated["firstSaved"] = updated["firstSaved"] or next(iter(result.get("saved", [])), "")
-                if any(group["id"] == updated.get("conversionFailure", {}).get("artworkId") for group in chunk["groups"]):
-                    updated.pop("conversionFailure", None)
-                continue
-            pieces, ordinary = [], []
-            for group in chunk["groups"]:
-                if single or basket.get(group["id"], {}).get("workType") not in {"illustration", "manga"}:
-                    if ordinary:
-                        pieces.append(ordinary)
-                        ordinary = []
-                    pieces.append([group])
-                else:
-                    ordinary.append(group)
-            if ordinary:
-                pieces.append(ordinary)
-            if len(pieces) == 1:
-                updated["remainingChunks"].append(chunk)
-            else:
-                updated["remainingChunks"].extend({"groups": groups, "pageCount": sum(len(g["pages"]) for g in groups),
-                                                    "requestId": secrets.token_hex(16), "context": chunk["context"]}
-                                                   for groups in pieces)
-        updated["totalBatches"] = updated["completedBatches"] + len(updated["remainingChunks"])
-        if updated["remainingChunks"]:
-            updated = WORKSPACE_STORE.save_task(updated, scope, expected=task)
-        else:
-            WORKSPACE_STORE.delete_task(task["id"], scope, revision=task.get("revision", 0))
-        return {"task": updated}, 200
 
     def _post_recent_search(self, data: dict):
         try:
@@ -5081,157 +4804,6 @@ class Handler(SimpleHTTPRequestHandler):
         except (OSError, ValueError, sqlite3.Error):
             return self.send_json({"error": "无法打开保存文件夹"}, 400)
 
-    @staticmethod
-    def _remaining_download_pages(item: dict, pages: list[int], quality: str, format: str,
-                                  save_root: Path, create_folder: bool, context: dict | None,
-                                  group_artworks: bool, skip_existing: bool,
-                                  skipped_files: list[str] | None = None) -> list[int]:
-        images = item.get("pageImages")
-        if not isinstance(images, list) or any(page >= len(images) for page in pages):
-            raise PixivPolicyError("图片页码超出范围")
-        if not skip_existing:
-            return pages
-        directory = resolve_download_target(save_root, str(item.get("title") or ""), str(item["id"]),
-                                            create_folder, context=context, group_artwork=group_artworks)
-        try:
-            present = LOCAL_CATALOG.existing_files(str(item["id"]), pages, quality,
-                                                  format if item.get("workType") == "ugoira" else "source", directory)
-        except (CatalogSchemaError, sqlite3.Error):
-            # A broken optional index must not make downloads unusable.
-            HTTP_LOG.warning("下载目录索引读取失败，将正常下载")
-            return pages
-        except OSError as exc:
-            raise PixivPolicyError("无法核验已下载文件，请检查原保存文件的访问权限与路径") from exc
-        if skipped_files is not None:
-            skipped_files.extend(str(file.relative_to(save_root)) for files in present.values() for file in files)
-        return [page for page in pages if page not in present]
-
-    @staticmethod
-    def _record_download_catalog(groups: list[tuple[dict, list[int], int]], saved: list[str],
-                                 save_root: Path, quality: str, format: str,
-                                 create_folder: bool, context: dict | None, group_artworks: bool) -> str:
-        try:
-            offset = 0
-            for item, pages, count in groups:
-                files = [save_root / file for file in saved[offset:offset + count]]
-                offset += count
-                directory = resolve_download_target(save_root, str(item.get("title") or ""), str(item["id"]),
-                                                    create_folder, context=context, group_artwork=group_artworks)
-                animation = item.get("workType") == "ugoira"
-                LOCAL_CATALOG.record(str(item["id"]), pages, quality, format if animation else "source",
-                                     directory, files, animation=animation)
-            if offset != len(saved):
-                raise ValueError("catalog publication mismatch")
-        except Exception:
-            HTTP_LOG.warning("文件已保存，但下载目录索引写入失败")
-            return "文件已保存，但下次可能无法跳过这些图片"
-        return ""
-
-    @staticmethod
-    def _record_download_history(
-        groups: list[tuple[dict, list[int], int]], result: dict,
-        save_root: Path, quality: str, ugoira_format: str,
-    ) -> str:
-        # This is auxiliary metadata AFTER publication. Never retry a successful
-        # download because the library is locked, full, corrupt, or unavailable.
-        try:
-            saved = result["saved"]
-            rows = []
-            offset = 0
-            for item, pages, file_count in groups:
-                files = saved[offset:offset + file_count]
-                offset += file_count
-                rows.append({
-                    "artworkId": item["id"], "title": item.get("title"), "artist": item.get("artist"),
-                    "workType": item.get("workType"), "pages": pages,
-                    "quality": quality, "format": ugoira_format if item.get("workType") == "ugoira" else "source",
-                    "files": [str(save_root / file) for file in files],
-                })
-            if groups and offset != len(saved):
-                raise ValueError("history publication mismatch")
-            receipt = publication_receipt({**result, "historyWarning": ""}, save_root)
-            DOWNLOAD_HISTORY.record(secrets.token_hex(24), rows, receipt=receipt)
-        except Exception:
-            HTTP_LOG.warning("文件已保存，但下载历史写入失败")
-            return "文件已保存，但下载历史记录失败"
-        return ""
-
-    @staticmethod
-    def _save_root(data: dict) -> Path:
-        raw = str(data.get("saveRoot") or "").strip()
-        root = Path(raw).expanduser() if raw else DOWNLOADS
-        if not root.is_absolute():
-            raise RequestInputError(400, "保存位置必须是绝对路径")
-        try:
-            candidate = reject_reparse_components(
-                root, "保存根目录不能是链接或重解析点",
-            )
-        except PixivPolicyError as exc:
-            raise RequestInputError(400, str(exc)) from exc
-        if not candidate.is_dir():
-            raise RequestInputError(400, "保存根目录不存在或不是文件夹")
-        return candidate
-
-    @staticmethod
-    def _download_options(data: dict) -> tuple[str, bool, NamingRule | None]:
-        quality = str(data.get("quality") or "original")
-        create_folder = data.get("createFolder", True)
-        if quality not in {"original", "regular"}:
-            raise RequestInputError(400, "图片质量无效")
-        if not isinstance(create_folder, bool):
-            raise RequestInputError(400, "createFolder 必须是布尔值")
-        if not isinstance(data.get("skipExisting", True), bool):
-            raise RequestInputError(400, "skipExisting 必须是布尔值")
-        try:
-            naming_rule = validate_naming_rule(data["namingRule"]) if "namingRule" in data else None
-        except ValueError as exc:
-            raise RequestInputError(400, str(exc)) from exc
-        return quality, create_folder, naming_rule
-
-    @staticmethod
-    def _ugoira_format(data: dict) -> str:
-        value = data.get("ugoiraFormat", "source")
-        if not isinstance(value, str) or value not in {"source", "gif", "mp4"}:
-            raise RequestInputError(400, "动图下载格式无效")
-        return value
-
-    @staticmethod
-    def _download_context(data: dict, *, required: bool = False) -> dict | None:
-        raw = data.get("context")
-        if raw is None and not required:
-            return None
-        if not isinstance(raw, dict):
-            raise RequestInputError(400, "下载目录上下文无效")
-        try:
-            return build_download_context(raw.get("kind"), raw.get("value"))
-        except PixivPolicyError as exc:
-            raise RequestInputError(400, "下载目录上下文无效") from exc
-
-    @staticmethod
-    def _selected_download_pages(pages: object) -> list[int]:
-        if not isinstance(pages, list) or not pages:
-            raise RequestInputError(400, "请至少选择一张图片")
-        if any(not isinstance(page, int) or isinstance(page, bool) or page < 0 for page in pages):
-            raise RequestInputError(400, "图片页码无效")
-        if len(pages) > DOWNLOAD_CHUNK_PAGES:
-            raise RequestInputError(400, f"单次下载最多处理 {DOWNLOAD_CHUNK_PAGES} 张图片")
-        return sorted(set(pages))
-
-    @staticmethod
-    def _normalized_download_groups(groups: object) -> OrderedDict[str, set[int]]:
-        if not isinstance(groups, list) or not 1 <= len(groups) <= DOWNLOAD_CHUNK_ARTWORKS:
-            raise RequestInputError(400, "批量选择范围无效")
-        normalized: OrderedDict[str, set[int]] = OrderedDict()
-        for group in groups:
-            if not isinstance(group, dict):
-                raise RequestInputError(400, "批量作品格式无效")
-            artwork_id = str(group.get("id") or "")
-            pages = group.get("pages")
-            if not artwork_id.isdigit() or not isinstance(pages, list) or not pages:
-                raise RequestInputError(400, "作品或图片页码无效")
-            normalized.setdefault(artwork_id, set()).update(Handler._selected_download_pages(pages))
-        return normalized
-
     def _download_authorization_snapshot(self) -> tuple[bool, int | None]:
         with SEARCH_SESSION_LOCKS_GUARD:
             snapshot = validated_authorization()
@@ -5246,13 +4818,7 @@ class Handler(SimpleHTTPRequestHandler):
                     raise SearchCancelledError("下载任务已移除或更新")
             return snapshot
 
-    def _check_download_publication(self, details: Iterable[ArtworkDetail]) -> None:
-        if hasattr(self, "_download_authorization"):
-            self._download_authorization_snapshot()
-        for detail in details:
-            detail.check_download()
-
-    def _start_animation_lookahead(self, cancel_event: threading.Event | None):
+    def _start_animation_lookahead(self, plan: DownloadPlan, cancel_event: threading.Event | None):
         """Prepare up to two saved batches within a bounded disk allowance."""
         queued = getattr(self, "_queued_task", None)
         depth = REQUEST_COORDINATOR.download_lookahead()
@@ -5270,16 +4836,15 @@ class Handler(SimpleHTTPRequestHandler):
                     return
                 upcoming = [chunk for chunk in chunks[1:1 + depth]
                             if len(chunk["groups"]) == 1 and chunk["groups"][0]["pages"] == [0]]
-                options = task["taskOptions"]
-                quality = options.get("quality", "original")
+                quality = plan.quality
                 authorization = (scope, authorized, epoch)
 
-            save_root = self._save_root(options)
+            save_root = plan.root
             # Reserve room for the current converted output and its owned copy.
             # Two equally bounded future archives total at most one GiB even
             # when the foreground archive limit is configured above 512 MiB.
             reserve = 2 * MAX_UGOIRA_BYTES + 64 * 1024 * 1024
-            if (options.get("ugoiraFormat") == "mp4"
+            if (plan.ugoira_format == "mp4"
                     and save_root.stat().st_dev == Path(tempfile.gettempdir()).stat().st_dev):
                 reserve += MAX_UGOIRA_TEMP_BYTES
             headroom = shutil.disk_usage(save_root).free - reserve
@@ -5311,13 +4876,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if item.get("workType") != "ugoira":
                     yield None
                     return
-                remaining = self._remaining_download_pages(
-                    item, [0], quality, options.get("ugoiraFormat", "source"),
-                    save_root, options.get("createFolder", False),
-                    chunk["context"], options.get("groupArtworks", False),
-                    options.get("skipExisting", True), [],
-                )
-                if not remaining:
+                context = build_download_context(chunk["context"]["kind"], chunk["context"]["value"])
+                if not _select_download(replace(plan, context=context), detail, [0]).pages:
                     yield None
                     return
                 with secure_staging_directory(save_root, prefix=".moku-ahead-") as cache_root:
@@ -5337,222 +4897,71 @@ class Handler(SimpleHTTPRequestHandler):
             HTTP_LOG.info("download lookahead skipped category=%s", type(exc).__name__)
 
     def _post_pixiv_batch_download(self, data: dict) -> tuple[dict, int]:
-        cancel_event = getattr(self, "_download_cancel", None)
-        try:
-            quality, create_folder, naming_rule = self._download_options(data)
-            ugoira_format = self._ugoira_format(data)
-            save_root = self._save_root(data)
-            download_context = self._download_context(data, required=create_folder)
-            group_artworks = data.get("groupArtworks", False)
-            if not isinstance(group_artworks, bool):
-                raise RequestInputError(400, "groupArtworks 必须是布尔值")
-        except RequestInputError as exc:
-            return {"error": str(exc)}, exc.status
-        try:
-            normalized = self._normalized_download_groups(data.get("groups"))
-        except RequestInputError as exc:
-            return {"error": str(exc)}, exc.status
-        total_pages = sum(len(pages) for pages in normalized.values())
-        if total_pages > DOWNLOAD_CHUNK_PAGES:
-            return {"error": f"单次下载最多处理 {DOWNLOAD_CHUNK_PAGES} 张图片"}, 400
-        chunk_groups = [{"id": artwork_id, "pages": sorted(pages)} for artwork_id, pages in normalized.items()]
-        try:
-            chunks = plan_download_chunks(
-                chunk_groups,
-                max_artworks=DOWNLOAD_CHUNK_ARTWORKS,
-                max_pages=DOWNLOAD_CHUNK_PAGES,
-            )
-        except SearchInputError as exc:
-            return {"error": str(exc)}, 400
-        if len(chunks) > 1:
-            return {
-                "error": "请求必须按图片优先分块提交",
-                "chunks": len(chunks),
-                "maxPagesPerChunk": DOWNLOAD_CHUNK_PAGES,
-                "maxArtworksPerChunk": DOWNLOAD_CHUNK_ARTWORKS,
-            }, 400
-
-        try:
-            download_details: list[ArtworkDetail] = []
-            history_groups: list[tuple[dict, list[int], int]] = []
-            skipped_pages = 0
-            skipped_files: list[str] = []
-
-            def stage_batch(
-                staging_root: Path,
-                staged: list[PublishedFileOwnership],
-            ) -> None:
-                nonlocal skipped_pages
-                selected_groups = {}
-                skipped_by_order = {}
-
-                def prepare_detail(group, stop):
-                    artwork_id, page_set = group
-                    raise_if_search_cancelled(stop)
-                    HTTP_LOG.info("download artwork=%s stage=detail", artwork_id)
-                    authorized, authorization_epoch = self._download_authorization_snapshot()
-                    detail = read_pixiv_download_detail(
-                        artwork_id, allow_r18=authorized,
-                        authorization_epoch=authorization_epoch,
-                        cancel_event=stop, network_timeout=90,
-                    )
-                    return page_set, detail
-
-                def select_detail(index, row, stop):
-                    nonlocal skipped_pages
-                    page_set, detail = row
-                    raise_if_search_cancelled(stop)
-                    item = detail.item
-                    skipped = []
-                    pages = self._remaining_download_pages(
-                        item, sorted(page_set), quality, ugoira_format,
-                        save_root, create_folder, download_context, group_artworks,
-                        data.get("skipExisting", True), skipped,
-                    )
-                    skipped_by_order[index] = skipped
-                    skipped_pages += len(page_set) - len(pages)
-                    if not pages:
-                        return None
-                    download_details.append(detail)
-                    selected_groups[index] = (detail, pages)
-                    return selected_groups[index]
-
-                counts = stage_artwork_groups(
-                    normalized.items(), quality, save_root, create_folder, staging_root, staged,
-                    download_context=download_context, group_artwork=group_artworks,
-                    ugoira_format=ugoira_format, cancel_event=cancel_event, naming_rule=naming_rule,
-                    lookahead=(lambda: self._start_animation_lookahead(cancel_event))
-                              if len(normalized) == 1 else None,
-                    resolve=prepare_detail, select=select_detail,
-                )
-                history_groups.extend((detail.item, pages, counts[detail.item["id"]])
-                                      for _, (detail, pages) in sorted(selected_groups.items()))
-                skipped_files.extend(file for index in sorted(skipped_by_order)
-                                     for file in skipped_by_order[index])
-
-            public_saved, cleanup_pending = _stage_and_publish_download(
-                save_root,
-                prefix=".moku-batch-",
-                stage=stage_batch,
-                cancel_event=cancel_event,
-                authorization_check=lambda: self._check_download_publication(download_details),
-            )
-            response_payload = {
-                "ok": True, "saved": public_saved,
-                "artworks": len(normalized), "pages": total_pages,
-                "skippedPages": skipped_pages,
-                "skippedFiles": skipped_files,
-                "catalogWarning": self._record_download_catalog(history_groups, public_saved, save_root, quality,
-                                                               ugoira_format, create_folder, download_context, group_artworks),
-                "cleanupPending": cleanup_pending,
-            }
-            response_payload["historyWarning"] = self._record_download_history(
-                history_groups, response_payload, save_root, quality, ugoira_format,
-            )
-            response_status = 200
-        except AuthorizationRevokedError as exc:
-            response_payload = {"error": str(exc)}
-            response_status = 403
-        except UgoiraExportError as exc:
-            response_payload = {"error": public_pixiv_error("动图转换", exc),
-                                "conversionFailure": {"artworkId": exc.artwork_id, "code": exc.code}}
-            response_status = 422
-        except PIXIV_OPERATION_ERRORS as exc:
-            response_payload = pixiv_error_payload("批量下载", exc, saving=True)
-            HTTP_LOG.warning("batch download failed category=%s", type(exc).__name__)
-            response_status = 502
-        return response_payload, response_status
+        return self._download(data, batch=True)
 
     def _post_pixiv_download(self, data: dict) -> tuple[dict, int]:
+        return self._download(data, batch=False)
+
+    def _publish_download(self, plan: DownloadPlan) -> tuple[list[DownloadGroup], list[str], bool]:
         cancel_event = getattr(self, "_download_cancel", None)
-        artwork_id = str(data.get("id") or "")
-        if not artwork_id.isdigit():
-            return {"error": "作品 ID 无效"}, 400
-        try:
-            quality, create_folder, naming_rule = self._download_options(data)
-            ugoira_format = self._ugoira_format(data)
-            save_root = self._save_root(data)
-            download_context = self._download_context(data, required=False)
-            selected_pages = self._selected_download_pages(data["pages"]) if "pages" in data else None
-            group_artworks = data.get("groupArtworks", False)
-            if not isinstance(group_artworks, bool):
-                raise RequestInputError(400, "groupArtworks 必须是布尔值")
-        except RequestInputError as exc:
-            return {"error": str(exc)}, exc.status
 
-        try:
-            authorized, authorization_epoch = self._download_authorization_snapshot()
+        def resolve(artwork_id, stop):
+            raise_if_search_cancelled(stop)
             HTTP_LOG.info("download artwork=%s stage=detail", artwork_id)
+            authorized, epoch = self._download_authorization_snapshot()
             detail = read_pixiv_download_detail(
-                artwork_id,
-                allow_r18=authorized,
-                authorization_epoch=authorization_epoch,
-                cancel_event=cancel_event,
-                network_timeout=90,
+                artwork_id, allow_r18=authorized, authorization_epoch=epoch, cancel_event=stop, network_timeout=90,
             )
-            item = detail.item
-            if selected_pages is None:
-                selected_pages = list(range(len(detail.download_urls)))
-            if len(selected_pages) > DOWNLOAD_CHUNK_PAGES:
-                raise PixivPolicyError(
-                    f"单作品下载最多处理 {DOWNLOAD_CHUNK_PAGES} 张图片"
-                )
-            if any(page >= len(detail.download_urls) for page in selected_pages):
-                raise PixivPolicyError("图片页码超出范围")
-            skipped_files: list[str] = []
-            pages_to_save = self._remaining_download_pages(item, selected_pages, quality, ugoira_format,
-                                                          save_root, create_folder, download_context, group_artworks,
-                                                          data.get("skipExisting", True), skipped_files)
-            def stage_single(
-                staging_root: Path,
-                staged: list[PublishedFileOwnership],
-            ) -> None:
-                if not pages_to_save:
-                    return
-                staged.extend(stage_artwork_pages(
-                    detail, pages_to_save, quality, save_root,
-                    create_folder, staging_root,
-                    download_context=download_context,
-                    group_artwork=group_artworks,
-                    cancel_event=cancel_event,
-                    ugoira_format=ugoira_format,
-                    naming_rule=naming_rule,
-                ))
+            if str(detail.item["id"]) != artwork_id:
+                raise PixivPolicyError("下载详情与请求的作品不符")
+            return detail
 
-            public_saved, cleanup_pending = _stage_and_publish_download(
-                save_root,
-                prefix=".moku-single-",
-                stage=stage_single,
-                cancel_event=cancel_event,
-                authorization_check=lambda: self._check_download_publication((detail,) if pages_to_save else ()),
+        prefix = ".moku-batch-" if plan.batch else ".moku-single-"
+        staging = secure_staging_directory(plan.root, prefix=prefix)
+        with staging as staging_root, ExitStack() as locks:
+            with owned_staging_batch() as staged:
+                groups = stage_artwork_groups(
+                    plan, staging_root, staged, resolve=resolve, cancel_event=cancel_event,
+                    lookahead=(lambda: self._start_animation_lookahead(plan, cancel_event))
+                              if plan.batch and len(plan.groups) == 1 else None,
+                )
+                raise_if_search_cancelled(cancel_event)
+                # Hold the final authorization check through the local commit.
+                # Until it succeeds the staging context owns every file.
+                locks.enter_context(credential_publication())
+                if hasattr(self, "_download_authorization"):
+                    self._download_authorization_snapshot()
+                for group in groups:
+                    if group.pages:
+                        group.detail.check_download()
+
+            # The publisher now owns the whole batch, including rollback.
+            saved = publish_staged_files(
+                staging_root, staged, save_root=plan.root, staging_locked=True, public_paths=True,
+                before_publish=lambda: begin_download_publication(lambda: raise_if_search_cancelled(cancel_event)),
             )
-            response_payload = {
-                "ok": True, "saved": public_saved,
-                "quality": quality, "source": "pixiv",
-                "pages": len(selected_pages),
-                "skippedPages": len(selected_pages) - len(pages_to_save),
-                "skippedFiles": skipped_files,
-                "catalogWarning": self._record_download_catalog([(item, pages_to_save, len(public_saved))] if pages_to_save else [],
-                                                               public_saved, save_root, quality, ugoira_format,
-                                                               create_folder, download_context, group_artworks),
-                "cleanupPending": cleanup_pending,
-            }
-            response_payload["historyWarning"] = self._record_download_history(
-                [(item, pages_to_save, len(public_saved))] if pages_to_save else [],
-                response_payload, save_root, quality, ugoira_format,
-            )
-            response_status = 200
+        return groups, saved, staging.cleanup_pending
+
+    def _download(self, data: dict, *, batch: bool) -> tuple[dict, int]:
+        try:
+            plan = DownloadPlan.from_request(data, batch=batch, default_root=DOWNLOADS)
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
+
+        try:
+            groups, saved, cleanup_pending = self._publish_download(plan)
         except AuthorizationRevokedError as exc:
-            response_payload = {"error": str(exc)}
-            response_status = 403
+            return {"error": str(exc)}, 403
         except UgoiraExportError as exc:
-            response_payload = {"error": public_pixiv_error("动图转换", exc),
-                                "conversionFailure": {"artworkId": exc.artwork_id, "code": exc.code}}
-            response_status = 422
+            return {"error": public_pixiv_error("动图转换", exc),
+                    "conversionFailure": {"artworkId": exc.artwork_id, "code": exc.code}}, 422
         except PIXIV_OPERATION_ERRORS as exc:
-            response_payload = pixiv_error_payload("Pixiv 下载", exc, saving=True)
-            response_status = 502
-        return response_payload, response_status
+            HTTP_LOG.warning("download failed category=%s", type(exc).__name__)
+            return pixiv_error_payload("批量下载" if batch else "Pixiv 下载", exc, saving=True), 502
+
+        return finish_download(
+            plan, groups, saved, cleanup_pending, catalog=LOCAL_CATALOG, history=DOWNLOAD_HISTORY,
+        ), 200
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "8765"))

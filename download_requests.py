@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 import sqlite3
@@ -19,7 +20,7 @@ from download_execution import (
     cancel_download_execution, download_execution, download_execution_active, download_migration_guard,
 )
 from download_history import DownloadHistory, ReceiptRow, create_receipt_table, receipt_journal_exists
-from workspace_store import WorkspaceStore
+from workspace_store import WorkspaceStore, queued_download_request
 
 
 Response = tuple[dict, int]
@@ -53,6 +54,25 @@ class DownloadRequestError(ValueError):
     def __init__(self, message: str, status: int = 400) -> None:
         super().__init__(message)
         self.status = status
+
+
+def _check_file_counts(payload: dict, pages: int) -> None:
+    # A source animation produces two files (ZIP and frame manifest).
+    skipped = payload.get("skippedPages", 0)
+    saved = pages - skipped
+    if not (saved <= len(payload.get("saved", [])) <= 2 * saved
+            and skipped <= len(payload.get("skippedFiles", [])) <= 2 * skipped):
+        raise DownloadRequestError("下载回执与保存页数不符，请核对成品后重新发起任务", 503)
+
+
+def queued_download_result(payload: dict, pages: int) -> dict:
+    """Only a verified queue head can supply a missing legacy page count."""
+    if "pages" not in payload:
+        _check_file_counts(payload, pages)
+        return {**payload, "pages": pages}
+    if payload["pages"] != pages:
+        raise DownloadRequestError("下载回执与任务页数不符，请核对成品后重试", 503)
+    return payload
 
 
 def _request_identity(request_id: object, route: str, body: dict, scope: str, receipt_scope: str) -> tuple[str, str, str]:
@@ -122,6 +142,7 @@ class DownloadRequests:
     def _read_success(self, request_id: str, fingerprints: tuple[str, ...]) -> Response | None:
         lookup = "SELECT fingerprint, result, files FROM completed WHERE id=?"
         recovery_error = None
+        stale_outputs = None
         if self._history is not None:
             try:
                 with self._history.recovery_journal() as connection:
@@ -130,9 +151,11 @@ class DownloadRequests:
                 recovery_error = exc
             else:
                 if row is not None:
-                    # A pending publication record belongs to the last attempt.
+                    # A failed journal cleanup can leave an earlier attempt here.
                     try:
-                        return self._verify_receipt(row, fingerprints)
+                        payload, stale_outputs = self._verify_receipt(row, fingerprints)
+                        if payload is not None:
+                            return payload, 200
                     except DownloadRequestError as error:
                         if error.status != 503:
                             raise
@@ -145,9 +168,13 @@ class DownloadRequests:
                 row = connection.execute(lookup, (request_id,)).fetchone()
             finally:
                 connection.close()
-            result = self._verify_receipt(row, fingerprints)
-            if result is not None:
-                return result
+            payload, outputs = self._verify_receipt(row, fingerprints)
+            if payload is not None:
+                # Only a verified replacement at exactly the same destinations
+                # can stand in for stale files from the recovery journal.
+                if stale_outputs is not None and stale_outputs != outputs:
+                    return None
+                return payload, 200
         if recovery_error is not None:
             if isinstance(recovery_error, ValueError):
                 raise DownloadRequestError("暂时无法核对下载回执，请继续原任务重试", 503) from recovery_error
@@ -155,59 +182,63 @@ class DownloadRequests:
         return None
 
     @staticmethod
-    def _verify_receipt(row, fingerprints: tuple[str, ...]) -> Response | None:
-        if not row:
-            return None
+    def _verify_receipt(row, fingerprints: tuple[str, ...]) -> tuple[dict | None, list[str]]:
+        """Return a replayable payload and the validated destinations, even for stale files."""
+        if row is None:
+            return None, []
         if row[0] not in fingerprints:
             raise DownloadRequestError("下载任务内容或账户已变更，请重新发起下载", 409)
-        # Completion evidence must not authorize another execution when corrupt.
+        corrupt = DownloadRequestError("下载完成回执损坏，未重复执行；请核对成品后重新发起任务", 503)
         try:
             payload, files = json.loads(row[1]), json.loads(row[2])
-        except (TypeError, ValueError) as error:
-            logging.getLogger("moku.http").warning("Download receipt could not be decoded: %s", error)
-            raise DownloadRequestError("下载完成回执损坏，未重复执行；请核对成品后重新发起任务", 503)
-        if not isinstance(payload, dict) or not isinstance(files, list):
-            raise DownloadRequestError("下载完成回执损坏，未重复执行；请核对成品后重新发起任务", 503)
+        except (TypeError, ValueError, RecursionError) as error:
+            raise corrupt from error
+        if (not isinstance(payload, dict) or payload.get("ok", True) is not True or "saved" not in payload
+                or payload.get("pending") or payload.get("inactive") or not isinstance(files, list) or not files):
+            raise corrupt
         paths = []
         for key in ("saved", "skippedFiles"):
             values = payload.get(key, [])
             if not isinstance(values, list) or any(not isinstance(value, str) or not value or "\0" in value for value in values):
-                raise DownloadRequestError("下载完成回执损坏，未重复执行；请核对成品后重新发起任务", 503)
+                raise corrupt
             paths.extend(values)
         for key in ("pages", "skippedPages", "artworks"):
             if key in payload and (type(payload[key]) is not int or payload[key] < 0):
-                raise DownloadRequestError("下载完成回执损坏，未重复执行；请核对成品后重新发起任务", 503)
+                raise corrupt
+        if "pages" in payload:
+            _check_file_counts(payload, payload["pages"])
         paths = list(dict.fromkeys(paths))
         if len(files) != len(paths):
-            raise DownloadRequestError("下载完成回执损坏，未重复执行；请核对成品后重新发起任务", 503)
+            raise corrupt
         receipt_root = None
         seen_paths = set()
         for relative, file in zip(paths, files):
             if (not isinstance(file, list) or len(file) != 3
                     or not isinstance(file[0], str) or not file[0] or "\0" in file[0]
-                    or type(file[1]) is not int or file[1] < 0 or type(file[2]) is not int):
-                raise DownloadRequestError("下载完成回执损坏，未重复执行；请核对成品后重新发起任务", 503)
+                    or type(file[1]) is not int or file[1] <= 0 or type(file[2]) is not int):
+                raise corrupt
             relative, path = Path(relative), Path(file[0])
             if (relative.anchor or not relative.parts or ".." in relative.parts
                     or not path.is_absolute() or ".." in path.parts
                     or len(path.parts) <= len(relative.parts) or path in seen_paths):
-                raise DownloadRequestError("下载完成回执损坏，未重复执行；请核对成品后重新发起任务", 503)
+                raise corrupt
             root = path.parents[len(relative.parts) - 1]
             if root / relative != path or receipt_root is not None and root != receipt_root:
-                raise DownloadRequestError("下载完成回执损坏，未重复执行；请核对成品后重新发起任务", 503)
+                raise corrupt
             receipt_root = root
             seen_paths.add(path)
         if payload.get("skippedPages") and not payload.get("skippedFiles"):
             # Older receipts cannot prove skipped files; require explicit recovery.
-            raise DownloadRequestError("下载完成回执损坏，未重复执行；请核对成品后重新发起任务", 503)
+            raise corrupt
+        outputs = [path for path, _, _ in files]
         for path, size, mtime in files:
             try:
                 info = artifact_file_state(Path(path))
             except (FileNotFoundError, NotADirectoryError, StaleArtifactError):
-                return None
+                return None, outputs
             if info["size"] != size or info["mtime"] != mtime:
-                return None
-        return payload, 200
+                return None, outputs
+        return payload, outputs
 
     def _confirm_receipt(self, request_id: str, fingerprints: tuple[str, ...]) -> Response | None:
         try:
@@ -291,6 +322,66 @@ class DownloadRequests:
         except (OSError, sqlite3.Error):
             receipt = self._confirm_receipt(request_id, fingerprints)
         return receipt if receipt is not None else ({}, 204)
+
+    def migrate_task(self, task: dict, *, scope: str, durable_scope: str, output_root: Path) -> Response:
+        """Reconcile legacy receipts before splitting remaining animation batches."""
+        if self._workspace is None:
+            raise RuntimeError("Queued migration requires a workspace")
+        head = task["remainingChunks"][0]["requestId"]
+        # Hold the same execution guard as the queued writer. The workspace
+        # compares revisions again at the final save or removal.
+        with self.migration_guard(head) as available:
+            if not available:
+                return {"pending": True, "requestId": head}, 202
+            return self._reconcile_task(task, self._workspace, scope, durable_scope, output_root)
+
+    def _reconcile_task(self, task: dict, workspace: WorkspaceStore, auth_scope: str,
+                        scope: str, output_root: Path) -> Response:
+        updated = {**task, "remainingChunks": [], "chunkPolicy": "animation-artwork-v1"}
+        basket = {row["id"]: row["item"] for row in workspace.load(scope)["basket"]}
+        for chunk in task["remainingChunks"]:
+            single = task["kind"] == "single"
+            endpoint, body = queued_download_request(task, chunk, scope)
+            # 204 is a probe sentinel, never a successful download receipt.
+            result, status = self.probe(chunk["requestId"], endpoint, body, scope=auth_scope,
+                                        durable_scope=scope, output_root=output_root)
+            if status == 202:
+                return {"pending": True, "requestId": chunk["requestId"]}, 202
+            if status == 200:
+                result = queued_download_result(result, chunk["pageCount"])
+                updated["completedBatches"] += 1
+                updated["savedCount"] += result["pages"]
+                updated["fileCount"] += len(result.get("saved", []))
+                updated["skippedCount"] += result.get("skippedPages", 0)
+                updated["firstSaved"] = updated["firstSaved"] or next(iter(result.get("saved", [])), "")
+                if any(group["id"] == updated.get("conversionFailure", {}).get("artworkId") for group in chunk["groups"]):
+                    updated.pop("conversionFailure", None)
+                continue
+            if status != 204:
+                raise DownloadRequestError("无法确认旧任务的下载结果，请稍后重试", 503)
+            pieces, ordinary = [], []
+            for group in chunk["groups"]:
+                if single or basket.get(group["id"], {}).get("workType") not in {"illustration", "manga"}:
+                    if ordinary:
+                        pieces.append(ordinary)
+                        ordinary = []
+                    pieces.append([group])
+                else:
+                    ordinary.append(group)
+            if ordinary:
+                pieces.append(ordinary)
+            if len(pieces) == 1:
+                updated["remainingChunks"].append(chunk)
+            else:
+                updated["remainingChunks"].extend({"groups": groups, "pageCount": sum(len(g["pages"]) for g in groups),
+                                                    "requestId": secrets.token_hex(16), "context": chunk["context"]}
+                                                   for groups in pieces)
+        updated["totalBatches"] = updated["completedBatches"] + len(updated["remainingChunks"])
+        if updated["remainingChunks"]:
+            updated = workspace.save_task(updated, scope, expected=task, migrating=True)
+        else:
+            workspace.delete_task(task["id"], scope, revision=task.get("revision", 0))
+        return {"task": updated}, 200
 
     def migration_guard(self, request_id: str):
         return nullcontext(True) if self._path is None else download_migration_guard(self._path, request_id)

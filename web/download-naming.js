@@ -46,7 +46,7 @@ globalThis.downloadNaming = (() => {
     return avoidWindowsDeviceName(parts.join(rule.separator)) + extension;
   }
 
-  function editor(root, changed) {
+  function editor(root, changed, cancelled) {
     const list = root.querySelector("[data-naming-presets]");
     const count = root.querySelector("[data-naming-count]");
     const defaultPreset = root.querySelector("[data-naming-default]");
@@ -84,6 +84,11 @@ globalThis.downloadNaming = (() => {
     }
 
     function start(preset = null) {
+      if (editing) {
+        message.textContent = "请先应用或取消正在编辑的命名预设。";
+        name.focus();
+        return;
+      }
       editing = preset || {};
       const rule = preset?.rule || {...standard, fields: []};
       name.value = preset?.label || "";
@@ -180,7 +185,11 @@ globalThis.downloadNaming = (() => {
       apply({...config, defaultId: id, visible: config.visible.includes(id) ? config.visible : [...config.visible, id]});
     };
     add.onclick = () => start();
-    root.querySelector("[data-naming-cancel]").onclick = () => { end(); defaultPreset.focus(); };
+    root.querySelector("[data-naming-cancel]").onclick = () => {
+      end();
+      cancelled?.();
+      defaultPreset.focus();
+    };
     remove.onclick = () => {
       const {id} = editing;
       end();

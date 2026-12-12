@@ -12,21 +12,27 @@ let activeTagQuery = "猫耳";
 let activeSearchSnapshotId = null;
 let searchRequestSequence = 0;
 let searchGeneration = 0;
-let requestPolicyMode = "safe";
-let requestModeEditing = false;
-const REQUEST_MODES = ["safe", "normal", "fast"];
-const REQUEST_MODE_LABELS = ["安全", "普通", "激进"];
-let requestBlockedKind = "";
-let requestPolicyWaiting = false;
 let lastPageInteraction = performance.now();
-let requestPolicyRevision = 0;
-let requestPolicyReadSequence = 0;
-let requestPolicyRefresh = null;
-let requestCooldownUntil = 0;
-let requestToken = null;
+const requestPolicy = createRequestPolicy({
+  request: (...args) => fetchJson(...args),
+  cancelPrefetch: cancelSearchPrefetch,
+  resumePrefetch: () => scheduleSearchPrefetch(activeTagQuery, currentPage, activeSearchFilters, searchGeneration),
+});
 let animationFormats = {gif: true, mp4: null};
-let requestTokenPromise = null;
-let requestTokenController = null;
+// Classic scripts share these entry points with the preview cache and page controllers.
+var {fetchJson, fetchBytes, notifySearchCancellation, waitForPromiseOrAbort} = createRequestClient({
+  onReady({version, animationFormats: formats}) {
+    $("#appVersion").textContent = `MOKU · v${version}`;
+    if (formats) animationFormats = formats;
+  },
+  currentPolicyRead: requestPolicy.currentPolicyRead,
+  onError: requestPolicy.noteError,
+  startArtworkRead() {
+    const id = nextSearchRequestId();
+    cancelSearchPrefetch();
+    return id;
+  },
+});
 let viewGeneration = 0;
 let pendingNavigationPage = null;
 let activeSearchContext = { kind: "tags", value: "猫耳" };
@@ -41,7 +47,6 @@ let pageRefreshPending = false;
 let navigationRevision = 0;
 let pageRefreshController = null;
 let resultSelectionEnabled = false;
-let singleDownloadPending = false;
 let detailDownloadProgress = null;
 let batchDownloadProgress = null;
 let activeWorkspace = null;
@@ -49,15 +54,11 @@ let accountOrigin = false;
 let renderedAuthorWorks = null;
 let contextReturns = {};
 let workspaceReturn = null;
-let resumableBatchTask = null;
-let resumableSingleTask = null;
-let activeDownload = null;
 let lastKnownLoggedIn = null;
 let lastKnownAuthState = "unauthenticated";
 let lastKnownAuthorizationGeneration = null;
 let lastKnownBrowsingGeneration = null;
 let lastKnownBrowsingPolicyStatus = "ready";
-let downloadAuthorizationRevision = 0;
 let authStatusGeneration = 0;
 let appConnection = null;
 let loginMethod = "app";
@@ -68,15 +69,11 @@ let authMethodNeedsRepair = false;
 let appConnectionTimer = null;
 let appConnectionRevision = 0;
 let appConnectionBusy = false;
-const pendingTasks = new Map();
 let pendingTasksMarkup = null;
 let savedRecentSearches = [];
 const batchCandidateContextByArtwork = new Map();
 const batchCandidateResultPageByArtwork = new Map();
 const MAX_SELECTED_PAGES = 1000;
-const DOWNLOAD_CHUNK_ARTWORKS = 20;
-const DOWNLOAD_CHUNK_PAGES = 200;
-const DOWNLOAD_BATCH_IMAGE_PAGES = {safe: 1, normal: 4, fast: 8};
 const DETAIL_PAGE_WINDOW = 48;
 const DETAIL_REFRESH_COOLDOWN_MS = 30000;
 const BASKET_ARTWORK_WINDOW = 120;
@@ -86,6 +83,7 @@ const selection = createSelectionStore({maxPages: MAX_SELECTED_PAGES, onChange: 
 const galleryPreviewCache = createPreviewImageCache({reuseDetached:true});
 const basketPreviewCache = createPreviewImageCache({retainUnused:true,maxImages:240,priority:2});
 const searchPageCache = createSearchPageCache({cancelRequest:notifySearchCancellation});
+const artistLoads = createArtistLoads(waitForPromiseOrAbort);
 const searchLifecycle = createSearchLifecycle({
   cancelRequest: notifySearchCancellation,
   pages: searchPageCache,
@@ -349,7 +347,7 @@ const workspaceSync = createWorkspaceSync({
   request: (url, options) => fetchJson(url, options),
   getAuthorizationGeneration: () => lastKnownAuthorizationGeneration,
   readBasket: () => selection.snapshot(),
-  canRestore: () => !selection.locked && !singleDownloadPending,
+  canRestore: () => !selection.locked,
   onRecent: rows => {
     savedRecentSearches = rows;
     $("#recentSearches").title = "";
@@ -357,16 +355,12 @@ const workspaceSync = createWorkspaceSync({
   },
   applyWorkspace: data => {
     restoreBasketView(data.basket);
-    pendingTasks.clear();
-    for (const saved of data.tasks || []) {
-      const task = {revision: 0, ...saved, persisted: true, authorizationRevision: downloadAuthorizationRevision};
-      pendingTasks.set(task.id, task);
-    }
+    downloads.restore(data.tasks || []);
     updateSelectionBar();
     renderPendingTasks();
     if (selectedPageCount() > MAX_SELECTED_PAGES) {
       showTaskDock("采集篮选择已保留", `当前 ${selectedPageCount()} 张，请减少至 ${MAX_SELECTED_PAGES} 张以内再保存或批量下载。`, 8000);
-    } else if (pendingTasks.size) showTaskDock("有未完成的下载", `${pendingTasks.size} 项任务已暂停，可在下载页继续。`, 8000);
+    } else if (downloads.pending.length) showTaskDock("有未完成的下载", `${downloads.pending.length} 项任务已暂停，可在下载页继续。`, 8000);
   },
   onStatus: state => {
     $("#workspaceNotice").hidden = !state.basketError || state.basketError===dismissedWorkspaceError;
@@ -375,15 +369,30 @@ const workspaceSync = createWorkspaceSync({
       ? "采集篮超过容量，当前选择仍保留在窗口中。" : "本机采集篮暂未同步。";
     $("#recentSearchStatus").textContent=state.recentError ? "最近搜索暂未保存" : "";
     $("#recentSearchRetry").disabled=state.loading;
-    $("#workspaceRetry").disabled = state.loading || selection.locked || singleDownloadPending;
     syncSearchScopedControls();
     if (state.ready && !state.loading) scheduleSearchPrefetch(activeTagQuery, currentPage, activeSearchFilters, searchGeneration);
   },
   onScopeChanged: () => {
-    downloadAuthorizationRevision++;
     handleAuthorizationLoss("Pixiv 账户状态已变更");
     return syncAuthStatus();
   },
+});
+
+const downloads = createDownloadTasks({
+  request: (url, options, timeout) => fetchJson(url, options, timeout),
+  workspace: workspaceSync,
+  blocked: () => Boolean(requestPolicy.blockedKind),
+  chooseDirect: chooseDirectDownload,
+  onChange() {
+    renderPendingTasks();
+    renderDownloadStatus();
+  },
+  onPublished(task) {
+    historyView.refresh();
+    dispatchEvent(new Event("moku-download-history-changed"));
+    updateDetailDownloadProgress(task, "running");
+  },
+  onNotice: announceToast,
 });
 
 let workspaceNoticeError=null, dismissedWorkspaceError=null;
@@ -460,139 +469,52 @@ function restoreBasketView(rows) {
 }
 
 async function restoreWorkspaceWhenUnlocked() {
-  if (workspaceSync.needsRestore && !selection.locked && !singleDownloadPending) await workspaceSync.restore();
+  if (workspaceSync.needsRestore && !selection.locked) await workspaceSync.restore();
 }
 
 function renderPendingTasks() {
   const holder = $("#pendingDownloads");
   if (!holder) return;
+  const runningTask = downloads.active;
+  const current = runningTask?.task;
   const visibleTasks = new Map();
-  if (activeDownload) visibleTasks.set(activeDownload.task.id, activeDownload.task);
-  for (const [id, task] of pendingTasks) if (!visibleTasks.has(id)) visibleTasks.set(id, task);
+  if (current) visibleTasks.set(current.id, current);
+  for (const task of downloads.pending) if (task !== current) visibleTasks.set(task.id, task);
   holder.hidden = !visibleTasks.size;
-  $("#pendingDownloadSummary").textContent=activeDownload
-    ? `下载中 · ${activeDownload.task.savedCount} / ${activeDownload.task.savedCount+activeDownload.task.remainingChunks.reduce((sum,chunk)=>sum+chunk.pageCount,0)} 张`
+  $("#pendingDownloadSummary").textContent=current
+    ? `下载中 · ${current.savedCount} / ${downloadTotalPages(current)} 张`
     : `未完成任务 · ${visibleTasks.size} 项`;
-  const locked = contextNavigationLocked() || Boolean(activeDownload) || selection.locked || singleDownloadPending;
+  const locked = contextNavigationLocked() || downloads.busy || selection.locked;
   const markup = [...visibleTasks.values()].map(task => {
     const options = task.kind === "single" ? task.taskOptions.body : task.taskOptions;
     const title = task.kind === "single" ? `作品 ${options.id}` : "采集篮下载";
-    const running = activeDownload?.task.id === task.id;
-    return `<div class="pending-task"><div><b>${esc(title)} · ${running ? "下载中 · " : ""}剩余 ${task.remainingChunks.length} 批</b><small>${options.quality === "regular" ? "标准预览" : "原图"} · ${esc(options.ugoiraFormat === "source" ? "源格式" : (options.ugoiraFormat || "source").toUpperCase())} · ${esc(options.saveRoot || "默认下载目录")}</small></div>${task.conversionFailure ? `<button type="button" data-adjust-task="${esc(task.id)}" ${locked ? "disabled" : ""}>调整参数</button>` : ""}${running ? `<button type="button" data-pause-task="${esc(task.id)}" ${activeDownload.pauseRequested ? "disabled" : ""}>${activeDownload.pauseRequested ? "正在暂停…" : "暂停"}</button>` : `<button type="button" data-resume-task="${esc(task.id)}" ${locked || !task.remainingChunks.length ? "disabled" : ""}>继续</button>`}<button type="button" data-remove-task="${esc(task.id)}" ${locked ? "disabled" : ""}>移除</button></div>`;
+    const running = current === task;
+    return `<div class="pending-task"><div><b>${esc(title)} · ${running ? "下载中 · " : ""}剩余 ${task.remainingChunks.length} 批</b><small>${options.quality === "regular" ? "标准预览" : "原图"} · ${esc(options.ugoiraFormat === "source" ? "源格式" : (options.ugoiraFormat || "source").toUpperCase())} · ${esc(options.saveRoot || "默认下载目录")}</small></div>${task.conversionFailure ? `<button type="button" data-adjust-task="${esc(task.id)}" ${locked ? "disabled" : ""}>调整参数</button>` : ""}${running ? `<button type="button" data-pause-task="${esc(task.id)}" ${runningTask.pauseRequested ? "disabled" : ""}>${runningTask.pauseRequested ? "正在暂停…" : "暂停"}</button>` : `<button type="button" data-resume-task="${esc(task.id)}" ${locked || !task.remainingChunks.length ? "disabled" : ""}>继续</button>`}<button type="button" data-remove-task="${esc(task.id)}" ${locked ? "disabled" : ""}>移除</button></div>`;
   }).join("");
   if (markup === pendingTasksMarkup) return;
   pendingTasksMarkup = markup;
   $("#pendingDownloadList").innerHTML = markup;
   $("#pendingDownloadList").querySelectorAll("[data-resume-task]").forEach(button => {
-    button.onclick = () => resumeSavedTask(pendingTasks.get(button.dataset.resumeTask));
+    button.onclick = () => resumeSavedTask(downloads.get(button.dataset.resumeTask));
   });
   $("#pendingDownloadList").querySelectorAll("[data-adjust-task]").forEach(button => {
-    button.onclick = () => adjustSavedTask(pendingTasks.get(button.dataset.adjustTask));
+    button.onclick = () => adjustSavedTask(downloads.get(button.dataset.adjustTask));
   });
   $("#pendingDownloadList").querySelectorAll("[data-pause-task]").forEach(button => {
-    button.onclick = () => pauseDownloadTask(button.dataset.pauseTask);
+    button.onclick = () => downloads.pause(button.dataset.pauseTask);
   });
   $("#pendingDownloadList").querySelectorAll("[data-remove-task]").forEach(button => {
     button.onclick = async () => {
       if (contextNavigationLocked()) return;
-      try { await deleteSavedTask(button.dataset.removeTask); }
+      try { await downloads.remove(button.dataset.removeTask); }
       catch (error) { $("#pendingDownloadStatus").textContent = error.message; }
     };
   });
 }
 
-async function pauseDownloadTask(id) {
-  const running = activeDownload;
-  if (!running || running.task.id !== id || running.pauseInFlight) return;
-  running.pauseRequested = true;
-  if (running.cooldownUntil) { renderPendingTasks(); return; }
-  running.pauseInFlight = true;
-  renderPendingTasks();
-  try {
-    // The pause can race the initial POST. Retry until its owner is registered
-    // or the local operation ends; never abort the response that confirms the
-    // batch was rolled back or successfully published.
-    while (activeDownload === running && running.chunk) {
-      const requestId = running.chunk.requestId;
-      const result = await fetchJson("/api/pixiv/download/cancel", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({requestId}),
-      }, 8000);
-      if (result.cancelled) { running.pauseSentForId = requestId; return; }
-      await new Promise(resolve => setTimeout(resolve, 300));
-    }
-  } catch (error) {
-    if (activeDownload === running) {
-      running.pauseRequested = false;
-      announceToast(`暂停请求失败：${error.message}。可再次点击暂停。`);
-    }
-  } finally { running.pauseInFlight = false; renderPendingTasks(); }
-}
-
-function forgetTaskRetry(id) {
-  if (resumableSingleTask?.id === id) resumableSingleTask = null;
-  if (resumableBatchTask?.id === id) resumableBatchTask = null;
-}
-
-async function writeTaskState(path, payload, timeout = 12000) {
-  try {
-    return await fetchJson(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)}, timeout);
-  } catch (error) {
-    if (error.taskConflict) {
-      forgetTaskRetry(payload.task?.id ?? payload.id);
-      await workspaceSync.restore();
-    }
-    throw error;
-  }
-}
-
-async function saveDownloadTask(task, expectedTask = null, completedRequestId = null) {
-  if (task.transient || (!workspaceSync.ready && !task.persisted)) return;
-  if (!task.remainingChunks.length) { await deleteSavedTask(task.id); return; }
-  const authorization = downloadAuthorizationRevision;
-  const scope = workspaceSync.scope;
-  const payload=completedRequestId ? {scope,checkpoint:{id:task.id,revision:task.revision,requestId:completedRequestId,
-    progress:{savedCount:task.savedCount,fileCount:task.fileCount,skippedCount:task.skippedCount,firstSaved:task.firstSaved}}}
-    : {task,scope,updateOnly:Boolean(task.persisted),...(expectedTask?{expectedTask}:{})};
-  const result = await writeTaskState("/api/workspace/task", payload);
-  if (authorization !== downloadAuthorizationRevision || scope !== workspaceSync.scope) throw new Error("Pixiv 账户状态已变更，请重新读取任务");
-  task.revision = result.task.revision;
-  pendingTasks.set(task.id, task);
-  renderPendingTasks();
-}
-
-async function deleteSavedTask(id) {
-  if (!workspaceSync.ready) throw new Error("本机任务尚未同步，请稍后重试");
-  const task = pendingTasks.get(id);
-  const revision = task?.revision ?? 0;
-  const scope = workspaceSync.scope;
-  const authorization = downloadAuthorizationRevision;
-  const result = await writeTaskState("/api/workspace/task/delete", {id, scope, revision});
-  if (authorization !== downloadAuthorizationRevision || scope !== workspaceSync.scope
-      || pendingTasks.get(id) !== task || (task?.revision ?? 0) !== revision) return;
-  pendingTasks.delete(id);
-  forgetTaskRetry(id);
-  renderPendingTasks();
-  if (result.pauseWarning) announceToast(result.pauseWarning);
-}
-
-function savedTaskRequest(task, chunk) {
-  return task.kind === "single"
-    ? {endpoint: task.taskOptions.endpoint, body: {...task.taskOptions.body, pages: chunk.groups[0].pages}, timeout: 1800000}
-    : {endpoint: "/api/pixiv/batch-download", body: {...task.taskOptions, groups: chunk.groups, context: chunk.context}, timeout: 1800000};
-}
-
-function downloadTaskCheckpoint(task) {
-  return JSON.stringify([task.kind, task.revision || 0, task.chunkPolicy || "", task.taskOptions, task.completedBatches || 0, task.totalBatches,
-    task.savedCount || 0, task.fileCount || 0, task.skippedCount || 0, task.firstSaved || "",
-    task.conversionFailure?.artworkId || "", task.conversionFailure?.code || "",
-    task.remainingChunks.map(chunk => [chunk.requestId, chunk.pageCount, chunk.context.kind, chunk.context.value,
-      chunk.groups.map(group => [group.id, group.pages])])]);
-}
-
 // Change only the failed/remaining work. Completed files and counters stay put.
 function adjustSavedTask(task) {
-  if (!task?.conversionFailure || contextNavigationLocked() || activeDownload || selection.locked || singleDownloadPending || !workspaceSync.ready) return;
+  if (!task?.conversionFailure || contextNavigationLocked() || downloads.busy || selection.locked || !workspaceSync.ready) return;
   let modal = $("#adjustTaskDialog");
   if (!modal) {
     modal = document.createElement("dialog");
@@ -604,9 +526,7 @@ function adjustSavedTask(task) {
       <div class="dialog-actions"><button id="adjustTaskConfirm" type="button">应用并继续</button><button id="adjustTaskCancel" type="button">取消</button></div>`;
     document.body.append(modal);
   }
-  const authorization = downloadAuthorizationRevision;
-  const expectedTask = JSON.parse(JSON.stringify(task));
-  const expectedCheckpoint = downloadTaskCheckpoint(task);
+  const expectedRevision = task.revision;
   const options = task.kind === "single" ? task.taskOptions.body : task.taskOptions;
   $("#adjustTaskQuality").value = options.quality;
   $("#adjustTaskFormat").innerHTML = downloadFormatOptions([
@@ -617,7 +537,7 @@ function adjustSavedTask(task) {
   $("#adjustTaskCancel").onclick = () => modal.close();
   $("#adjustTaskConfirm").disabled = false;
   $("#adjustTaskConfirm").onclick = async () => {
-    if (contextNavigationLocked() || authorization !== downloadAuthorizationRevision) {
+    if (contextNavigationLocked() || !downloads.owns(task)) {
       $("#adjustTaskStatus").textContent = "账户或任务状态已变更，请重新打开任务。";
       return;
     }
@@ -630,26 +550,16 @@ function adjustSavedTask(task) {
     $("#adjustTaskConfirm").disabled = true;
     $("#adjustTaskCancel").disabled = true;
     modal.oncancel = event => event.preventDefault();
-    setBasketSelectionLocked(true);
+    setDownloadSelectionLocked(true);
     let saveError = null;
     try {
-      const updated = {...task, taskOptions: JSON.parse(JSON.stringify(task.taskOptions)), signature: "",
-        remainingChunks: task.remainingChunks.map(chunk => ({...chunk, requestId: nextDownloadRequestId()}))};
-      const changedOptions = updated.kind === "single" ? updated.taskOptions.body : updated.taskOptions;
-      changedOptions.quality = quality;
-      changedOptions.ugoiraFormat = format;
-      delete updated.conversionFailure;
-      // Save first: a failed state write leaves the old task and request IDs intact.
-      await saveDownloadTask(updated, expectedTask);
-      if (authorization !== downloadAuthorizationRevision) throw new Error("账户已变更，请重新读取任务");
-      Object.assign(task, updated);
-      delete task.conversionFailure;
-      pendingTasks.set(task.id, task);
+      task = await downloads.adjust(task, quality, format);
+      if (!downloads.owns(task)) return;
       modal.close();
     } catch (error) {
       saveError = error;
     } finally {
-      setBasketSelectionLocked(false);
+      setDownloadSelectionLocked(false);
       $("#adjustTaskConfirm").disabled = false;
       $("#adjustTaskCancel").disabled = false;
       modal.oncancel = null;
@@ -659,13 +569,13 @@ function adjustSavedTask(task) {
       // A disconnected response can hide a committed edit. Re-read through the
       // workspace owner, preserving any local basket edits and account checks.
       await workspaceSync.restore();
-      if (authorization !== downloadAuthorizationRevision) { modal.close(); return; }
+      if (!downloads.owns(task)) { modal.close(); return; }
       if (!workspaceSync.ready) {
         $("#adjustTaskStatus").textContent = "任务状态读取失败，请关闭此窗口并重试本机记录同步。";
         return;
       }
-      const latest = pendingTasks.get(task.id);
-      if (!latest || downloadTaskCheckpoint(latest) !== expectedCheckpoint) {
+      const latest = downloads.get(task.id);
+      if (!latest?.conversionFailure || latest.revision !== expectedRevision) {
         modal.close();
         announceToast(latest ? "任务状态已重新读取，请从任务列表继续或调整。" : "任务已移除，列表已更新。");
         return;
@@ -678,32 +588,73 @@ function adjustSavedTask(task) {
   showAppDialog(modal);
 }
 
-async function rememberConversionFailure(task, error) {
-  if (!error.conversionFailure || task.authorizationRevision !== downloadAuthorizationRevision) return;
-  task.conversionFailure = error.conversionFailure;
-  try { await saveDownloadTask(task); }
-  catch { task.stateWarning = true; }
+function resumeSavedTask(task) {
+  if (!task || contextNavigationLocked() || !workspaceSync.ready) return;
+  return runDownload(task, {resume: true});
 }
 
-async function resumeSavedTask(task) {
-  if (!task || contextNavigationLocked() || activeDownload || selection.locked || singleDownloadPending || !workspaceSync.ready) return;
-  task.authorizationRevision = downloadAuthorizationRevision;
-  setBasketSelectionLocked(true);
-  $("#pendingDownloadStatus").textContent = "正在继续保存的任务…";
+function renderDownloadStatus() {
+  const running = downloads.active;
+  if (!running) return;
+  const elapsed = Math.floor((performance.now() - running.startedAt) / 1000);
+  $("#pendingDownloadStatus").textContent = running.pauseRequested
+    ? "正在暂停…"
+    : running.cooldownUntil ? `正在等待 Pixiv 限频冷却 · 剩余 ${Math.max(0, Math.ceil((running.cooldownUntil - performance.now()) / 1000))} 秒 · 可点击暂停`
+    : running.checking ? `正在核对旧任务进度 · 已用 ${elapsed} 秒…`
+    : `已处理 ${running.task.savedCount} 张 · ${elapsed} 秒`;
+}
+
+// All three entry points share one owner for controls, retries and completion.
+// A retired account still releases the controls, but cannot publish a result.
+async function runDownload(task, {resume = false} = {}) {
+  if (!downloads.owns(task) || downloads.busy || selection.locked) return;
+  const single = !resume && task.kind === "single";
+  const button = resume ? null : $(single ? "#download" : "#batchDownload");
+  const status = $("#pendingDownloadStatus");
+  const title = resume ? "继续下载" : single ? "正在保存" : "批量下载";
+  if (button) {
+    announceToast("");
+    setDownloadButtonState(button, single ? "正在保存…" : "准备保存…", true);
+  }
+  setDownloadSelectionLocked(true);
+  const timer = setInterval(renderDownloadStatus, 1000);
   try {
-    await executeDownloadTask(task, chunk => savedTaskRequest(task, chunk), () => {
-      showTaskDock("继续下载", `第 ${task.completedBatches + 1}/${task.totalBatches} 批 · 已保存 ${savedDownloadPages(task)} 页`, 0);
+    updateDetailDownloadProgress(task, "running");
+    cancelSearchPrefetch();
+    showTaskDock(title, resume ? "正在继续保存的任务…" : "正在准备保存…", 0);
+    await downloads.run(task, () => {
+      renderDownloadStatus();
+      if (button) setDownloadButtonState(button, "正在保存…", true);
+      const progress = task.kind === "batch" && !resume
+        ? `已处理 ${task.savedCount} / ${downloadTotalPages(task)} 张`
+        : `第 ${task.completedBatches + 1}/${task.totalBatches} 批 · 已保存 ${savedDownloadPages(task)} 页`;
+      showTaskDock(title, progress, 0);
     });
-    const summary = `任务完成，已保存 ${savedDownloadPages(task)} 页${downloadCompletionWarnings(task)}`;
-    $("#pendingDownloadStatus").textContent=summary;
-    showTaskDock("下载完成", summary);
+    if (!downloads.owns(task)) return;
+    updateDetailDownloadProgress(task, "success");
+    void refreshDownloadedIndicators();
+    const saved = savedDownloadPages(task);
+    const summary = resume ? `任务完成，已保存 ${saved} 页`
+      : single ? `已保存 ${saved} 页，${task.fileCount} 个文件` : `已保存 ${saved} 张图片`;
+    const warnings = downloadCompletionWarnings(task);
+    status.textContent = summary + (single && task.firstSaved ? `：${task.firstSaved}` : "") + warnings;
+    showTaskDock(resume ? "下载完成" : single ? "保存完成" : "批量下载完成", summary + warnings, task.historyWarning ? 8000 : 3200);
   } catch (error) {
-    await rememberConversionFailure(task, error);
-    $("#pendingDownloadStatus").textContent = error.paused ? "任务已暂停，已完成批次保留，点击继续后下载。" : error.conversionFailure
-      ? `已暂停：${error.message}。作品 ${error.conversionFailure.artworkId} 转换未完成，可调整参数后继续剩余批次。`
-      : `已暂停：${error.message}。再次继续会重试失败的这一批。`;
-    showTaskDock("下载已暂停", error.message, 8000);
-  } finally { setBasketSelectionLocked(false); renderPendingTasks(); }
+    if (!downloads.owns(task)) return;
+    updateDetailDownloadProgress(task, error.paused ? "paused" : "error");
+    const saved = savedDownloadPages(task);
+    const reason = error.paused ? `下载已暂停，已保存 ${saved} 页。` : `已保存 ${saved} 页；保存失败：${error.message}。`;
+    const hint = error.taskConflict ? "请从更新后的任务列表继续。"
+      : error.conversionFailure && task.persisted ? `作品 ${error.conversionFailure.artworkId} 转换未完成，可调整参数后继续剩余批次。`
+      : resume ? "点击继续会重试未完成的批次。"
+      : `再次点击只继续剩余 ${task.remainingChunks.length} 批。`;
+    status.textContent = reason + hint;
+    showTaskDock(error.paused || resume ? "下载已暂停" : single ? "保存失败" : "批量下载中断", status.textContent, 8000);
+  } finally {
+    clearInterval(timer);
+    if (button) button.textContent = single ? downloadButtonLabel(normalDetail.item) : "下载已勾选图片";
+    setDownloadSelectionLocked(false);
+  }
 }
 
 function announceToast(message) {
@@ -728,142 +679,6 @@ function showTaskDock(title, text, holdMs = 3200) {
   taskDockTimer = holdMs > 0 ? setTimeout(dismissTaskDock, holdMs) : null;
 }
 
-async function getRequestToken() {
-  if (requestToken) return requestToken;
-  if (!requestTokenPromise) {
-    const controller = new AbortController();
-    requestTokenController = controller;
-    const timer = setTimeout(() => controller.abort(), 5000);
-    let pending;
-    pending = fetch("/api/health", {
-      cache: "no-store",
-      headers: { "Sec-Fetch-Site": "same-origin" },
-      signal: controller.signal,
-    })
-      .then((response) => {
-        if (!response.ok) throw new Error("本机服务未准备好");
-        return response.json();
-      })
-      .then((data) => {
-        if (data.protocolVersion !== 5 || data.applicationId !== "MOKU.PixivTagGallery") throw new Error("MOKU 后端版本过旧，请关闭当前窗口并重新启动 MOKU");
-        if (!data.requestToken) throw new Error("本机请求授权未初始化");
-        requestToken = data.requestToken;
-        $("#appVersion").textContent = `MOKU · v${data.version}`;
-        if (data.animationFormats) animationFormats = data.animationFormats;
-        return requestToken;
-      })
-      .catch((error) => {
-        if (controller.signal.aborted) throw new Error("本机服务连接超时或已取消");
-        throw error;
-      })
-      .finally(() => {
-        clearTimeout(timer);
-        if (requestTokenController === controller) requestTokenController = null;
-        if (!requestToken && requestTokenPromise === pending) requestTokenPromise = null;
-      });
-    requestTokenPromise = pending;
-  }
-  return requestTokenPromise;
-}
-
-function waitForPromiseOrAbort(promise, signal) {
-  if (!signal) return Promise.resolve(promise);
-  if (signal.aborted) return Promise.reject(signal.reason || new Error("请求已取消"));
-  return new Promise((resolve, reject) => {
-    const finish = (callback) => (value) => {
-      signal.removeEventListener("abort", abort);
-      callback(value);
-    };
-    const abort = () => reject(signal.reason || new Error("请求已取消"));
-    signal.addEventListener("abort", abort, { once: true });
-    Promise.resolve(promise).then(finish(resolve), finish(reject));
-  });
-}
-
-function responseError(payload, status) {
-  const data = payload !== null && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
-  const error = new Error(data.error || `请求失败（HTTP ${status}）`);
-  error.status=status;
-  error.basketConflict = data.basketConflict === true;
-  error.errorKind = data.errorKind;
-  if (data.errorKind === 'filtered') error.batch = data.batch;
-  error.retryAfterSeconds = data.retryAfterSeconds;
-  if (["verification_required", "authentication_required"].includes(data.errorKind)) {
-    requestPolicyReadSequence++;
-    requestBlockedKind = data.errorKind;
-    requestPolicyWaiting = true;
-    cancelSearchPrefetch();
-  } else if (data.errorKind === "upstream_rate_limit") {
-    requestPolicyReadSequence++;
-    requestPolicyWaiting = true;
-    requestCooldownUntil = Math.max(requestCooldownUntil, Date.now() + data.retryAfterSeconds * 1000);
-    cancelSearchPrefetch();
-  }
-  error.requestIdConflict = Boolean(data.requestIdConflict);
-  error.basketCapacity = Boolean(data.basketCapacity);
-  error.taskCapacity = Boolean(data.taskCapacity);
-  error.taskConflict = Boolean(data.taskConflict);
-  error.conversionFailure = data.conversionFailure || null;
-  error.cloudState=data.state || null;error.official=Boolean(data.official);
-  error.ownTaskCount = Number(data.ownTaskCount) || 0;
-  error.otherTaskCount = Number(data.otherTaskCount) || 0;
-  return error;
-}
-
-async function fetchJson(url, options = {}, timeoutMs = 12000) {
-  options.signal?.throwIfAborted();
-  const controller = new AbortController();
-  // Detail reads use the same bounded cancellation registry as search reads.
-  const detailRequestId = /^\/api\/pixiv\/artwork\/\d+(?:\?|$)/.test(url) ? nextSearchRequestId() : null;
-  if (detailRequestId) {
-    url += `${url.includes("?") ? "&" : "?"}requestId=${encodeURIComponent(detailRequestId)}`;
-    cancelSearchPrefetch();
-    controller.signal.addEventListener("abort", () => { void notifySearchCancellation(detailRequestId); }, {once: true});
-  }
-  const upstream = options.signal;
-  let timedOut = false;
-  const relayAbort = () => controller.abort(upstream.reason);
-
-  if (upstream) {
-    if (upstream.aborted) relayAbort();
-    else upstream.addEventListener("abort", relayAbort, { once: true });
-  }
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-
-  try {
-    const headers = new Headers(options.headers || {});
-    headers.set(
-      "X-MOKU-Request-Token",
-      await waitForPromiseOrAbort(getRequestToken(), controller.signal),
-    );
-    const response = await fetch(url, { ...options, headers, signal: controller.signal });
-    const text = await response.text();
-    let data = {};
-    try {
-      data = text ? JSON.parse(text) : {};
-    } catch {
-      throw new Error("服务返回了无法解析的数据");
-    }
-    if (!response.ok) throw responseError(data, response.status);
-    return data;
-  } catch (error) {
-    if (timedOut) {
-      const local = /^\/api\/(?:workspace|settings(?:[?/#]|$)|health(?:[?/#]|$))/.test(url) && !url.startsWith("/api/settings/pixiv");
-      const timeout = new Error(local ? "MOKU 本机服务响应超时" : "请求超时，请稍后重试");
-      timeout.timedOut = true;
-      throw timeout;
-    }
-    throw error;
-  } finally {
-    clearTimeout(timer);
-    if (upstream) upstream.removeEventListener("abort", relayAbort);
-  }
-}
-
 function nextSearchRequestId() {
   searchRequestSequence += 1;
   return `${Date.now().toString(36)}-${searchRequestSequence.toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
@@ -880,24 +695,6 @@ async function chooseSaveFolder(initial) {
   } catch (error) {
     if (error.timedOut) throw new Error("目录选择超时，请重新打开目录选择窗口");
     throw error;
-  }
-}
-
-async function notifySearchCancellation(requestId, endpoint = "/api/pixiv/search/cancel") {
-  if (!requestId || !requestToken) return;
-  try {
-    await fetch(endpoint, {
-      method: "POST",
-      cache: "no-store",
-      keepalive: true,
-      headers: {
-        "Content-Type": "application/json",
-        "X-MOKU-Request-Token": requestToken,
-      },
-      body: JSON.stringify({ requestId }),
-    });
-  } catch {
-    // The local service may already be closing; the browser request is still aborted below.
   }
 }
 
@@ -929,20 +726,22 @@ function currentPageNeedsMoreResults() {
 
 function searchPrefetchPaused() {
   return !resultSelectionEnabled || searchPending || pageRefreshPending || normalDetail.controller || basketDetail.controller || detailRefreshes.size
-    || selection.locked || singleDownloadPending || workspaceSync.loading || activeDownload
-    || requestBlockedKind || activeWorkspace || basketPageOpen() || document.hidden
-    || Date.now() < requestCooldownUntil;
+    || selection.locked || workspaceSync.loading || downloads.busy
+    || requestPolicy.blockedKind || activeWorkspace || basketPageOpen() || document.hidden
+    || Date.now() < requestPolicy.cooldownUntil;
 }
 
 function scheduleSearchPrefetch(tag, page, filters, generation, ahead = 1, intent = false) {
   const snapshotId = activeSearchSnapshotId;
   const identity = searchPageCache.key(tag, page + 1, filters, snapshotId);
+  const stillCurrent = () => generation === searchGeneration && currentPage === page
+    && identity === searchPageCache.key(activeTagQuery, currentPage + 1, activeSearchFilters, activeSearchSnapshotId);
   searchLifecycle.prefetch({
     enabled: filters.order !== "popular" && !searchPrefetchPaused() && searchHasMore
       && !currentPageNeedsMoreResults() && activeSearchContext.kind !== "pid" && !searchPageCache.has(identity),
     delay: intent ? 120 : 2000 + Math.random() * 500,
     ready: () => {
-      if (searchPrefetchPaused() || generation !== searchGeneration || currentPage !== page) return false;
+      if (searchPrefetchPaused() || !stillCurrent()) return false;
       if (!intent && performance.now() - lastPageInteraction < 1800) {
         scheduleSearchPrefetch(tag, page, filters, generation, ahead);
         return false;
@@ -960,7 +759,7 @@ function scheduleSearchPrefetch(tag, page, filters, generation, ahead = 1, inten
         const data = await searchPageCache.warm(identity, requestId,
           signal => fetchJson(`/api/pixiv/search?${query}`, {signal}, 90000),
           (ready, signal) => {void galleryPreviewCache.prepare(identity, ready.items, signal);});
-        if (!task.isCurrent() || !data || generation !== searchGeneration || currentPage !== page) return;
+        if (!task.isCurrent() || !data || !stillCurrent()) return;
         if (!Array.isArray(data.availablePages)) return;
         pageNumbers = data.availablePages;
         firstAvailablePage = Number(pageNumbers[0]) || page;
@@ -1166,34 +965,6 @@ function installImageFallbacks(root = document) {
 installPreviewImageRetry({root:document,allowed:()=>!contextNavigationLocked(),report:announceToast,
   loadArtwork:id=>readArtworkDetail(id,{})});
 
-async function fetchBytes(url, { signal, cache } = {}, timeoutMs = 30000) {
-  signal?.throwIfAborted();
-  const controller = new AbortController();
-  let timedOut = false;
-  const abort = () => controller.abort(signal.reason);
-  if (signal?.aborted) abort();
-  else signal?.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
-  try {
-    const headers = new Headers();
-    headers.set("X-MOKU-Request-Token", await waitForPromiseOrAbort(getRequestToken(), controller.signal));
-    controller.signal.throwIfAborted();
-    const response = await fetch(url, { headers, signal: controller.signal, cache });
-    if (!response.ok) {
-      let data = {};
-      try { data = await response.json(); } catch { /* Non-JSON errors retain the status fallback. */ }
-      throw responseError(data, response.status);
-    }
-    return await response.arrayBuffer();
-  } catch (error) {
-    if (timedOut) throw new Error("图片加载超时，请检查网络后重试");
-    throw error;
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", abort);
-  }
-}
-
 const ugoiraPreview = createUgoiraPreview({
   hoverDelay: 180,
   fetchJson: (url, options) => fetchJson(url, options, 30000),
@@ -1227,30 +998,30 @@ function attachUgoiraHoverTargets(root) {
 function syncSearchScopedControls() {
   renderPendingTasks();
   syncSearchSortControl();
-  const pageBusy=searchPending || pageRefreshPending;
-  const resultActionsDisabled = selection.locked || pageBusy || workspaceSync.loading || !resultSelectionEnabled || items.length === 0;
+  const pageBusy = searchPending || pageRefreshPending;
+  const selectionActionsDisabled = selection.locked || pageBusy || workspaceSync.loading;
+  const resultActionsDisabled = selectionActionsDisabled || !resultSelectionEnabled || items.length === 0;
   $("#selectAllPage").disabled = resultActionsDisabled;
   $("#clearPageSelection").disabled = resultActionsDisabled;
-  const selectionActionsDisabled = selection.locked || pageBusy || workspaceSync.loading;
   $("#clearSelection").disabled = selectionActionsDisabled || selection.size === 0;
   $("#openBatch").disabled = selectionActionsDisabled || selection.size === 0;
-  $("#batchDownload").disabled = selection.locked || pageBusy || singleDownloadPending || workspaceSync.loading || selectedPageCount() === 0;
-  $("#workspaceRetry").disabled = workspaceSync.loading || pageRefreshPending || selection.locked || singleDownloadPending;
-  $("#basketClear").disabled = contextNavigationLocked() || selection.locked || singleDownloadPending || batchCandidateItems.length === 0;
-  $("#basketDownload").disabled = contextNavigationLocked() || selection.locked || singleDownloadPending || selectedPageCount() === 0;
-  searchButton.disabled = selection.locked || pageBusy || singleDownloadPending || workspaceSync.loading;
+  $("#batchDownload").disabled = selectionActionsDisabled || selectedPageCount() === 0;
+  $("#workspaceRetry").disabled = workspaceSync.loading || pageRefreshPending || selection.locked;
+  $("#basketClear").disabled = contextNavigationLocked() || selection.locked || batchCandidateItems.length === 0;
+  $("#basketDownload").disabled = contextNavigationLocked() || selection.locked || selectedPageCount() === 0;
+  searchButton.disabled = selectionActionsDisabled;
   const detailReady = Boolean(
     normalDetail.item
     && normalDetail.artworkId !== null
     && String(normalDetail.item.id) === String(normalDetail.artworkId),
   );
-  $("#download").disabled = selection.locked || pageBusy || singleDownloadPending || workspaceSync.loading || !detailReady;
-  if (detailReady && !singleDownloadPending) {
+  $("#download").disabled = selectionActionsDisabled || !detailReady;
+  if (detailReady && !selection.locked) {
     $("#download").disabled ||= currentDownloadPages(normalDetail.item).length === 0;
     $("#download").textContent = downloadButtonLabel(normalDetail.item);
     updateDownloadNamingPreview();
   }
-  document.querySelectorAll("[data-select],[data-batch-select],[data-collection-page]").forEach(box=>{box.disabled=selection.locked || singleDownloadPending || workspaceSync.loading;});
+  document.querySelectorAll("[data-select],[data-batch-select],[data-collection-page]").forEach(box=>{box.disabled=selection.locked || workspaceSync.loading;});
   syncNavigationAvailability();
   renderDetailDownloadProgress();
 }
@@ -1283,6 +1054,7 @@ function clearDetail(message = "选择一件作品查看详情") {
 }
 
 function clearBrowsingCaches() {
+  artistLoads.clear();
   cancelGalleryPopularity();galleryIntent=null;galleryLinkedEntry=false;galleryDefaultViews.clear();galleryPopularViews.clear();galleryPopularityJobs.clear();
   searchPageCache.clear();
   galleryInteraction.clear();
@@ -1345,10 +1117,10 @@ function invalidateBrowsingViews() {
 }
 
 function handleAuthorizationLoss(reason = "Pixiv 已断开") {
-  resumableSingleTask = null;
-  resumableBatchTask = null;
+  dismissTaskDock();
+  $("#pendingDownloadStatus").textContent = "";
+  downloads.reset();
   ugoiraPreview.clear();
-  pendingTasks.clear();
   savedRecentSearches = [];
   renderRecentSearches();
   renderPendingTasks();
@@ -1389,7 +1161,6 @@ function updateSelectionBar() {
   $("#selectionCount").textContent = count
     ? `采集篮 ${count} 个作品 · ${pages}/${MAX_SELECTED_PAGES} 张图片`
     : `当前页 ${items.length} 个作品`;
-  $("#clearSelection").disabled = count === 0;
   if (document.body.classList.contains("batch-mode")) updateBatchDetailSummary();
   updateFloatingChrome();
   syncSearchScopedControls();
@@ -1467,9 +1238,9 @@ function clearAllCurrentPage() {
   render();
 }
 
-async function search(tag, page = 1, filters = readSearchFilters(), snapshotId = null, {manualRefresh=false,continuePage=false,returnTarget=undefined,order=filters.order || "default",preferenceKind=null,recordRecent=page===1 && !snapshotId && !manualRefresh}={}) {
+async function search(tag, page = 1, filters = readSearchFilters(), snapshotId = null, {artistLoad=null,manualRefresh=false,continuePage=false,returnTarget=undefined,order=filters.order || "default",preferenceKind=null,recordRecent=page===1 && !snapshotId && !manualRefresh}={}) {
   cancelGalleryPopularity();
-  if (selection.locked || singleDownloadPending || workspaceSync.loading || (pageRefreshPending && !manualRefresh)) return;
+  if (selection.locked || workspaceSync.loading || (pageRefreshPending && !manualRefresh)) return;
   checkpointNavigation();
   const previousReturns={...contextReturns};
   const preparedKey=!manualRefresh && !continuePage && snapshotId?searchPageCache.key(String(tag || "").trim(),page,filters,snapshotId):null;
@@ -1486,7 +1257,7 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
   invalidateDetailView();
   const generation = ++searchGeneration;
   const requestId = nextSearchRequestId();
-  const task = searchLifecycle.begin(previousView, {requestId, pageKey: prepared ? preparedKey : null});
+  const task = searchLifecycle.begin(previousView, {requestId, artistLoad, pageKey: prepared ? preparedKey : null});
   const requestedSnapshotId = snapshotId || nextSearchRequestId();
   const cleanTag = String(tag || "").trim() || "原创";
   const requestedFilters = {
@@ -1547,14 +1318,17 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
       resultTag=`uid:${candidates.candidates[0].userId}`;
       resultContext={kind:"uid",value:candidates.candidates[0].userId};
     }
-    if(resultContext.kind==="uid")artistPage.showProfile(resultContext.value,manualRefresh,manualRefresh);
+    if(resultContext.kind==="uid"){
+      const refreshProfile=manualRefresh && !artistLoad?.started;
+      artistPage.showProfile(resultContext.value,refreshProfile,refreshProfile);
+    }
     else artistPage.clear();
     artistPage.setLoading(galleryLinkedEntry,galleryLinkedEntry,browseOptions.buttonVisible());
     if(order==="popular" && resultContext.kind!=="pid"){
       activeTagQuery=resultTag;activeSearchContext=resultContext;activeSearchFilters=requestedFilters;
       activeSearchSnapshotId=requestedSnapshotId;searchSurface="gallery";
       $("#tagTitle").textContent=resultContext.value;
-      committed=await loadGalleryPopularity(1,{refresh:manualRefresh,signal:task.signal,throwOnFailure:true});
+      committed=await loadGalleryPopularity(1,{artistLoad,refresh:manualRefresh,signal:task.signal,throwOnFailure:true});
       task.signal.throwIfAborted();
       if(!committed)throw new Error($("#searchSortStatus").textContent || artistPage.snapshot().sortMessage || "排序准备失败，请重试");
       if(recordRecent)rememberSearch(cleanTag,requestedFilters);
@@ -1584,7 +1358,15 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
           || ["verification_required","authentication_required","upstream_rate_limit"].includes(error.errorKind))throw error;
       }
     }
-    if(!data)data=await task.read(requestId, signal => fetchJson(`/api/pixiv/search?${query}`, {signal}, 90000));
+    if(!data && artistLoad){
+      data=await artistLoad.read(task.signal,signal=>{
+        signal.addEventListener("abort",()=>notifySearchCancellation(requestId),{once:true});
+        return fetchJson(`/api/pixiv/search?${query}`,{signal},90000);
+      });
+      task.signal.throwIfAborted();
+    }else if(!data){
+      data=await task.read(requestId, signal => fetchJson(`/api/pixiv/search?${query}`, {signal}, 90000));
+    }
     if (task !== searchLifecycle.active) return;
     task.page = null;
 
@@ -1640,7 +1422,7 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
       return;
     }
     if (task !== searchLifecycle.active) return;
-    const retry=()=>search(cleanTag,page,requestedFilters,requestedSnapshotId,{manualRefresh,continuePage,returnTarget,order,preferenceKind,recordRecent});
+    const retry=artistLoad?()=>startGalleryLoad({refresh:manualRefresh}):()=>search(cleanTag,page,requestedFilters,requestedSnapshotId,{manualRefresh,continuePage,returnTarget,order,preferenceKind,recordRecent});
     if(previousView.hadCommittedResults || previousView.artist.kind==="candidates"){
       contextReturns={...previousView.contextReturns};
       artistPage.restore(previousView.artist);
@@ -1701,17 +1483,13 @@ function reconcileSelectedArtworkPreviews(freshItems) {
   const mergePreview = (existing) => {
     const fresh = freshById.get(String(existing.id));
     if (!fresh) return existing;
-    // Result pages are summaries, possibly from an older search snapshot.
-    // Only another full detail may replace the authoritative page count/type.
-    if (!Array.isArray(fresh.pageImages)) {
-      return {...fresh, ...existing, thumb: fresh.thumb || existing.thumb,
-        bookmarks: existing.bookmarks ?? fresh.bookmarks ?? null,
-        loginOnly: Boolean(fresh.loginOnly || existing.loginOnly),
-        restriction: ["r18","r18g"].includes(fresh.restriction) ? fresh.restriction : existing.restriction ?? fresh.restriction};
-    }
-    const merged = { ...existing, ...fresh };
-    if (fresh.bookmarks == null) merged.bookmarks = existing.bookmarks ?? null;
-    return merged;
+    // Cached searches may contain old details. Only a new detail read can
+    // change the selected work's page count and trim its selected pages.
+    if (fresh === existing || fresh.pageImages) return existing;
+    return {...fresh, ...existing, thumb: fresh.thumb || existing.thumb,
+      bookmarks: existing.bookmarks ?? fresh.bookmarks ?? null,
+      loginOnly: Boolean(fresh.loginOnly || existing.loginOnly),
+      restriction: ["r18","r18g"].includes(fresh.restriction) ? fresh.restriction : existing.restriction ?? fresh.restriction};
   };
   const updated = [];
   selection.snapshot().forEach(({item}) => {
@@ -1807,10 +1585,10 @@ const cloudControls=createCloudControls({
   prepareAccount:options=>Promise.all([accountView.prepare(options),discoveryView?.prepare(options)]),
   checkUpdates:options=>accountView.checkUpdates(options),
   clearStarted:()=>Promise.all([accountView.stopBackground(),discoveryView?.stopBackground()]),
-  preferencesChanged:(prefs,sync,loaded)=>{
+  preferencesChanged:(prefs,sync,loaded,namingStamp)=>{
     if(loaded){mokuTheme.setMode(prefs.themeMode);configureDownloadNaming(prefs.downloadNaming);}
     browseOptions.configure(prefs,loaded);syncHomeSortControl();syncSearchSortControl();
-    settingsView?.update(prefs,sync,loaded);
+    settingsView?.update(prefs,sync,loaded,namingStamp);
     const syncAction=accountSyncPresentation(prefs,sync,loaded);
     const syncButton=$("#accountSync");
     syncButton.disabled=lastKnownLoggedIn!==true || syncAction.disabled;
@@ -1826,17 +1604,14 @@ const cloudControls=createCloudControls({
     return window.pywebview.api.pixiv_official_author(id);
   },
 });
-settingsView=createAccountSettings({root:$("[data-account-settings]"),save:patch=>cloudControls.savePreferences(patch),
+settingsView=createAccountSettings({root:$("[data-account-settings]"),save:(patch,expected)=>cloudControls.savePreferences(patch,expected),
   syncNow:()=>cloudControls.refresh(),clearCache:()=>cloudControls.clearCache(),
   browse:chooseSaveFolder,
   report:announceToast});
-mokuTheme.bindSave(async themeMode=>{
-  try{
-    if(lastKnownLoggedIn===null)await syncAuthStatus();
-    await cloudControls.savePreferences({themeMode});
-  }
-  catch(error){showTaskDock("界面主题",error.message,4500);}
-});
+mokuTheme.bindSave(async themeMode => {
+  if (lastKnownLoggedIn === null) await syncAuthStatus();
+  await cloudControls.savePreferences({themeMode});
+}, error => showTaskDock("界面主题", error.message, 4500));
 configureDownloadNaming();
 $("#downloadNamingPreset").onchange=updateDownloadNamingPreview;
 pixivDisplayView=createPixivDisplaySettings({root:$("[data-pixiv-display]"),request:requestAccount,
@@ -1860,101 +1635,6 @@ document.querySelectorAll("a[data-project-external]").forEach(link=>{
       .catch(()=>showTaskDock("项目链接","链接打开失败，可右键复制链接",5000));
   };
 });
-async function prepareDesktopExit({update=false,requestId=null}={}) {
-  if(document.body.inert)throw Error("正在准备退出，请稍候");
-  const preparation={requestId};
-  desktopExitPreparation=preparation;
-  document.body.inert=true;
-  selection.metadataPaused=true;
-  try {
-    if(update && (activeDownload || singleDownloadPending || selection.locked)){
-      throw Error("请等待下载任务完成或中断后再更新");
-    }
-    if(searchPending){
-      if(update)throw Error("请等待当前搜索完成或取消后更新");
-      cancelActiveSearch();
-    }
-    if(cloudControls.busy)throw Error("请等待收藏或关注操作完成");
-    const issues=[];
-    async function drain(wait, message){
-      try{await wait();}
-      catch(error){
-        if(update)throw error;
-        console.warn("Could not confirm a save before closing",error);
-        issues.push(message || error.message);
-      }
-    }
-    await drain(()=>cloudControls.settled(),"未能确认程序设置已保存。");
-    await drain(()=>workspaceSync.waitForSave({retryOnce:!update,requireRead:update}));
-    if(typeof pixivDisplayView!=='undefined')await drain(()=>pixivDisplayView?.waitForSave(),"未能确认 Pixiv 浏览设置已保存。");
-    const forms=[settingsView];
-    if(typeof sourceSearchView!=='undefined'){
-      await drain(()=>sourceSearchView.waitForSave(),"未能确认搜图设置已保存。");
-      forms.push(sourceSearchView);
-    }
-    if(desktopExitPreparation!==preparation)throw Error("退出准备已取消，请重试");
-    const dirtyForms=forms.filter(form=>form.dirty);
-    if(dirtyForms.length || issues.length){
-      if(update)throw Error("请先保存设置改动");
-      const dialog=$("#desktopCloseDialog");
-      preparation.dialog=dialog;
-      $("#desktopCloseTitle").textContent=issues.length ? "有改动尚未确认保存" : "保存设置改动？";
-      $("#desktopCloseDescription").textContent=issues.length ? `${issues.join("")}直接退出可能丢失这些改动。` : "直接退出会放弃本次修改。";
-      dialog.querySelector('[value="save"]').hidden=Boolean(issues.length);
-      dialog.returnValue="cancel";
-      const choice=await new Promise(resolve=>{
-        dialog.addEventListener("close",()=>resolve(dialog.returnValue),{once:true});
-        showAppDialog(dialog);
-      });
-      if(desktopExitPreparation!==preparation)return null;
-      if(choice!=="save" && choice!=="discard"){
-        cancelDesktopExit(preparation);
-        return null;
-      }
-      if(choice==="save")for(const form of dirtyForms){
-        if(desktopExitPreparation!==preparation)return null;
-        if(form.dirty && !await form.saveForExit())throw Error("有设置未保存，请检查设置后重试");
-      }
-    }
-    if(cloudControls.busy)throw Error("请等待收藏或关注操作完成");
-    if(desktopExitPreparation!==preparation)return null;
-    return preparation;
-  }catch(error){
-    cancelDesktopExit(preparation);
-    throw error;
-  }
-}
-
-let desktopExitPreparation=null;
-
-function cancelDesktopExit(preparation=desktopExitPreparation) {
-  if(!preparation || preparation!==desktopExitPreparation)return;
-  desktopExitPreparation=null;
-  document.body.inert=false;
-  selection.metadataPaused=false;
-  if(preparation.dialog?.open)preparation.dialog.close("cancel");
-}
-
-globalThis.mokuDesktopCloseUnavailable=(requestId=null)=>{
-  if(desktopExitPreparation && desktopExitPreparation.requestId!==requestId)return;
-  cancelDesktopExit();
-  showTaskDock("暂时无法退出","无法确认本机记录已保存，请检查后重试关窗",5000);
-};
-globalThis.mokuPrepareDesktopClose=async(requestId=null)=>{
-  try{
-    const preparation=await prepareDesktopExit({requestId});
-    return preparation!==null && desktopExitPreparation===preparation;
-  }catch(error){
-    showTaskDock("暂时无法退出",error.message,5000);
-    return false;
-  }
-};
-
-createAppUpdates({root:$("[data-account-settings]"),request:fetchJson,report:announceToast,openUpdates:async()=>{
-  const category=$('[data-settings-category="updates"]');category.click();
-  await openAccount("settings");
-  if(activeWorkspace==="account"){$("#accountPage").scrollTop=0;category.focus({preventScroll:true});queueNavigationRecord();}
-},beforeRestart:()=>prepareDesktopExit({update:true}),cancelRestart:cancelDesktopExit});
 for(const id of ["saveRoot","createFolder"])$("#"+id).addEventListener("input",()=>{downloadDefaultsTouched=true;});
 $("#openRequestSettings").onclick=()=>{helpDialog.close();void openAccount("settings");};
 
@@ -2063,7 +1743,7 @@ function restoreSortedView(saved){
   preserveViewport(window,()=>{artistPage.restore(saved.artist);restoreResultPage(saved.source);});
   void refreshDownloadedIndicators();
 }
-async function loadGalleryPopularity(page,{refresh=false,signal=null,restoring=false,throwOnFailure=false}={}){
+async function loadGalleryPopularity(page,{artistLoad=null,refresh=false,signal=null,restoring=false,throwOnFailure=false}={}){
   cancelGalleryPopularity();cancelSearchPrefetch();
   $("#searchFailure").replaceChildren();
   const task=searchLifecycle.beginSort(signal);
@@ -2083,23 +1763,26 @@ async function loadGalleryPopularity(page,{refresh=false,signal=null,restoring=f
     const parameters={kind:author?"author":"search",uid:author?uid:"",query:author?"":activeTagQuery,fuzzy:String(Boolean(filters.fuzzy)),mode:filters.mode,workType:filters.workType,
       includeAi:String(filters.includeAi),startDate:filters.startDate || "",endDate:filters.endDate || "",page:String(page),
       index:requestedIndex,refresh:queued?.refresh?"1":"0"};
-    const events={signal:task.signal,
-      progress:state=>{if(task.isCurrent()){
-        requestedIndex=state.index;
+    const progress=state=>{
+      if(task.isCurrent()){
         if(!restoring)galleryPopularityJobs.set(key,{index:state.index,refresh:false});
         setGallerySort("popular",state.ready?`${author?"全部可见作品":"本次搜索候选池"} · ${state.total} 件`:`已读取 ${state.loaded} 件${state.counted?` · 已核对 ${state.counted} 件收藏数`:""}${state.missing?` · ${state.missing} 件缺少收藏数`:""}，正在准备…`);
-      }}};
-    let result;
-    try{
-      result=await readPopularityPage(requestAccount,parameters,events);
-    }catch(error){
-      if(restoring || !requestedIndex || !["cache_miss","source_changed"].includes(error.errorKind) ||
-        task.signal.aborted || !task.isCurrent() || account!==lastKnownAuthorizationGeneration)throw error;
-      galleryPopularViews.delete(key);
-      galleryPopularityJobs.set(key,{index:"",refresh:true});
-      page=1;
-      result=await readPopularityPage(requestAccount,{...parameters,index:"",page:"1",refresh:"1"},events);
-    }
+      }
+    };
+    const read=async (signal,notify)=>{
+      const events={signal,progress(state){requestedIndex=state.index;notify(state);}};
+      try{
+        return await readPopularityPage(requestAccount,parameters,events);
+      }catch(error){
+        if(restoring || !requestedIndex || !["cache_miss","source_changed"].includes(error.errorKind) ||
+          signal.aborted || account!==lastKnownAuthorizationGeneration)throw error;
+        galleryPopularViews.delete(key);
+        galleryPopularityJobs.set(key,{index:"",refresh:true});
+        page=1;
+        return readPopularityPage(requestAccount,{...parameters,index:"",page:"1",refresh:"1"},events);
+      }
+    };
+    const result=await (artistLoad?artistLoad.read(task.signal,read,progress):read(task.signal,progress));
     if(!task.isCurrent() || account!==lastKnownAuthorizationGeneration)return false;
     task.page = null;
     if(!restoring)galleryPopularityJobs.delete(key);
@@ -2137,6 +1820,7 @@ async function openLinkedSearch(tag,returnTarget,options={}){
     const filters=readSearchFilters(),order=options.order || browseOptions.order(context.kind);
     galleryPreferenceKind=context.kind;galleryDraftOrder=order;galleryLinkedEntry=true;
     galleryIntent={tag,page:options.page || 1,filters,returnTarget,order,preferenceKind:context.kind};
+    cancelSearchPrefetch();
     activeTagQuery=tag;activeSearchContext=context;activeSearchFilters={...filters};activeSearchSnapshotId=null;
     items=[];currentPage=1;pageNumbers=[1];preloadedThrough=1;firstAvailablePage=1;searchHasMore=false;searchOrderingPending=false;resultSelectionEnabled=false;
     contextReturns.gallery=returnTarget;searchSurface="gallery";
@@ -2145,8 +1829,20 @@ async function openLinkedSearch(tag,returnTarget,options={}){
     else artistPage.clear();
     $("#tag").value=tag;syncSearchKind();$("#tagTitle").textContent=context.value;$("#count").textContent="选择排序后点击开始加载";
     render();$("#pagination").innerHTML="";scrollToResults();setGallerySort(order);queueNavigationRecord();
-    if(browseOptions.automatic() || options.start)await startGalleryLoad();
+    if(browseOptions.automatic() || options.start || canResumeArtist())await startGalleryLoad();
   }catch(error){if(revision===navigationRevision)announceToast(error.message);}
+}
+function artistLoadKey(intent,order){
+  return JSON.stringify([galleryViewKey(intent.tag,intent.filters),order,intent.page]);
+}
+function savedGalleryView(key,order){
+  if(order==="popular")return galleryPopularityJobs.has(key)?null:galleryPopularViews.get(key);
+  return galleryDefaultViews.get(key);
+}
+function canResumeArtist(){
+  if(!galleryIntent || activeSearchContext.kind!=="uid")return false;
+  if(artistLoads.has(artistLoadKey(galleryIntent,galleryDraftOrder)))return true;
+  return savedGalleryView(galleryViewKey(galleryIntent.tag,galleryIntent.filters),galleryDraftOrder)?.source.linked;
 }
 async function startGalleryLoad({restoring=false,refresh=false}={}){
   if(searchPending || searchLifecycle.sorting){
@@ -2156,17 +1852,22 @@ async function startGalleryLoad({restoring=false,refresh=false}={}){
     if (!searchPending) renderPagination();
     syncSearchSortControl();return;
   }
-  if(contextNavigationLocked() && !restoring)return;
+  if((contextNavigationLocked() && !restoring) || selection.locked || workspaceSync.loading || pageRefreshPending)return;
   const intent=galleryIntent || {tag:activeTagQuery,page:1,filters:{...activeSearchFilters},returnTarget:contextReturns.gallery,preferenceKind:galleryPreferenceKind};
   const revision=navigationRevision,order=galleryDraftOrder;
-  const key=galleryViewKey(intent.tag,intent.filters),saved=(order==="popular"?galleryPopularViews:galleryDefaultViews).get(key);
-  if(!refresh && saved && (order!=="popular" || !galleryPopularityJobs.has(key))){
+  const saved=savedGalleryView(galleryViewKey(intent.tag,intent.filters),order);
+  const loadKey=artistLoadKey(intent,order);
+  if(!refresh && !artistLoads.has(loadKey) && saved){
     galleryIntent=null;
     restoreSortedView({...saved,source:{...saved.source,intent:null,linked:galleryLinkedEntry,draft:order,preferenceKind:galleryPreferenceKind}});
     syncSearchSortControl();queueNavigationRecord();return;
   }
-  const committed=await search(intent.tag,refresh?1:intent.page,intent.filters,null,{manualRefresh:refresh,returnTarget:intent.returnTarget,order,preferenceKind:intent.preferenceKind});
-  if(revision===navigationRevision && committed)galleryIntent=null;
+  const artistLoad=activeSearchContext.kind==="uid"?artistLoads.acquire(loadKey,intent,refresh):null;
+  const manualRefresh=artistLoad?.refresh ?? refresh;
+  const committed=await search(intent.tag,manualRefresh?1:intent.page,intent.filters,null,
+    {artistLoad,manualRefresh,returnTarget:intent.returnTarget,order,preferenceKind:intent.preferenceKind});
+  if(revision!==navigationRevision)return;
+  if(committed)galleryIntent=null;
   syncSearchSortControl();queueNavigationRecord();
 }
 function openArtistPage(userId,options={}){
@@ -2221,7 +1922,7 @@ async function requestAccount(url,options={}) {
 const downloadStatistics=createDownloadStatistics({root:$("#downloadStatistics"),request:fetchJson});
 const accountView=createAccountPage({root:$("#accountPage"),request:requestAccount,escape:esc,statistics:downloadStatistics,
   allowed:()=>!contextNavigationLocked(),changed:queueNavigationRecord,
-  selected:id=>selection.has(id),canChoose:()=>!selection.locked && !singleDownloadPending && !workspaceSync.loading,choose:(item,checked,origin)=>toggleArtworkSelection(item,checked,origin),
+  selected:id=>selection.has(id),canChoose:()=>!selection.locked && !workspaceSync.loading,choose:(item,checked,origin)=>toggleArtworkSelection(item,checked,origin),
   openUpdates:scope=>openDiscovery({kind:"following",scope},true),
   openArtist:id=>{accountOrigin=true;openArtistPage(id);},
   openArtwork:(item,origin)=>{accountOrigin=true;void select(-1,item,origin.context);openDownloadPage();},
@@ -2241,11 +1942,12 @@ const accountView=createAccountPage({root:$("#accountPage"),request:requestAccou
 
 discoveryView=createDiscoveryPage({root:$("#discoveryPage"),request:requestAccount,escape:esc,
   viewed:rows=>accountView.seenWorks(rows),
+  beginFeedVisit:accountView.beginFeedVisit,
   allowed:()=>!contextNavigationLocked(),signedIn:()=>lastKnownLoggedIn===true,generation:()=>lastKnownAuthorizationGeneration,
   changed:()=>{queueNavigationRecord();void cloudControls.hydrate();},
   openArtwork:(item,origin)=>{accountOrigin=false;void select(-1,item,origin.context);openDownloadPage();},
   openArtist:id=>{accountOrigin=false;openArtistPage(id);},
-  choose:toggleArtworkSelection,selected:id=>selection.has(id),canChoose:()=>!selection.locked && !singleDownloadPending && !workspaceSync.loading,
+  choose:toggleArtworkSelection,selected:id=>selection.has(id),canChoose:()=>!selection.locked && !workspaceSync.loading,
   installImages:installImageFallbacks,attachUgoira:attachUgoiraHoverTargets,
   report:message=>showTaskDock("发现",message,4000),browse:browseOptions,autoPrepare:()=>cloudControls.getPreferences().autoSync,
   backgroundAllowed:()=>cloudControls.canPrepareBackground()});
@@ -2600,7 +2302,9 @@ function preparePageNavigation({record=true,keepNormalRead=false}={}) {
   pageHistory?.cancelRestore();
   pageRefreshController?.abort();pageRefreshController=null;pageRefreshPending=false;
   if(searchPending){
-    const previous=searchLifecycle.reset();
+    const load=searchLifecycle.active?.artistLoad;
+    if(load && !galleryIntent)galleryIntent=load.intent;
+    const previous=searchLifecycle.reset({detachArtist:true});
     searchPending=false;searchGeneration++;
     if(previous){
       restoreInterruptedSearch(previous);
@@ -2708,6 +2412,7 @@ function restoreInterruptedSearch(previous){
   restoreResultPage(source);
 }
 function restoreResultPage(source){
+  cancelSearchPrefetch();
   const retainCards=source.ready && resultSelectionEnabled && items.length>0 && source.items!==null
     && source.query===activeTagQuery && source.snapshot===activeSearchSnapshotId && source.page===currentPage
     && JSON.stringify(source.filters)===JSON.stringify(activeSearchFilters)
@@ -2716,9 +2421,10 @@ function restoreResultPage(source){
   activeTagQuery=source.query;activeSearchContext={...source.context};activeSearchFilters={...source.filters};activeSearchSnapshotId=source.snapshot;
   items=source.items?.slice() || [];currentPage=source.page;pageNumbers=source.pages.slice();firstAvailablePage=source.first;preloadedThrough=source.through;
   searchHasMore=source.hasMore;searchOrderingPending=source.ordering;resultSelectionEnabled=source.ready && source.items!==null;searchLoadedAt=source.loadedAt;
-  reconcileSelectedArtworkPreviews(items);$("#tagTitle").textContent=source.label;$("#count").textContent=source.count;
+  $("#tagTitle").textContent=source.label;$("#count").textContent=source.count;
   if(retainCards){syncResultSelectionControls();updateSelectionBar();void cloudControls.hydrate();}else render();
   renderPagination();syncSearchSortControl(source.sortMessage || "");
+  scheduleSearchPrefetch(activeTagQuery,currentPage,activeSearchFilters,searchGeneration);
   if(!resultSelectionEnabled && !galleryIntent)grid.innerHTML='<div class="empty-state"><b>准备就绪</b><p>输入标签后点击“开始寻找”。</p></div>';
 }
 async function restorePageState(state,scope) {
@@ -2746,9 +2452,10 @@ async function restorePageState(state,scope) {
   searchSurface=state.searchSurface;
   const wantsNormal=state.baseView==="detail" || state.baseView==="batch" || state.workspaceReturn==="download" || state.basket;
   if(wantsNormal && state.normal){
-    const item=state.normal.item || await scope.read(signal=>readArtworkDetail(state.normalId,{signal}));
-    if(!state.normal.item)rememberArtworkDetail(item);
-    normalDetail.artworkId=item.id;renderDetail(item,items.findIndex(row=>row.id===item.id),state.normal.context);
+    const cached=availableDetail(state.normal.item);
+    const item=cached || await scope.read(signal=>readArtworkDetail(state.normalId,{signal}));
+    if(!cached)rememberArtworkDetail(item);
+    normalDetail.artworkId=item.id;renderDetail(item,state.normal.context);
     normalDetail.loadedAt=state.normal.item?state.normal.loadedAt:Date.now();normalDetail.pageOffset=state.normal.offset;renderCollectionPageWindow(item);
     normalDetailView.restorePage(state.normal.page);
   }else if(state.baseView==="detail" && state.normalId){
@@ -2793,7 +2500,10 @@ async function restorePageState(state,scope) {
     downloadDefaultsTouched=true;
   }
   updateFormatHint();syncSearchScopedControls();syncPreviewResources();
-  if(state.baseView==="gallery" && galleryIntent && browseOptions.automatic())await scope.read(()=>startGalleryLoad({restoring:true}));
+  if(state.baseView==="gallery" && galleryIntent){
+    if(canResumeArtist())void startGalleryLoad({restoring:true});
+    else if(browseOptions.automatic())await scope.read(()=>startGalleryLoad({restoring:true}));
+  }
   await scope.afterPaint(()=>applyPageScroll(state));
 }
 
@@ -2805,7 +2515,7 @@ function applyPageScroll(state) {
 }
 
 async function refreshCurrentPage() {
-  if(contextNavigationLocked() || pageRefreshPending || normalDetail.controller || basketDetail.controller || selection.locked || singleDownloadPending)return;
+  if(contextNavigationLocked() || pageRefreshPending || normalDetail.controller || basketDetail.controller || selection.locked)return;
   checkpointNavigation();
   const state=capturePageState(),surface=activeScrollSurface();
   const previewScope=surface===window?document:surface;
@@ -2871,6 +2581,10 @@ function setWorkspace(view) {
   if (view !== "download") normalDetailView.suspend();
   if (activeWorkspace === "history" && view !== "history") historyView.close();
   activeWorkspace = view;
+  if (view === "download" && normalDetail.artworkId && !normalDetail.item && !normalDetail.controller) {
+    // The outgoing navigation cancelled a read, but kept the user's target.
+    void loadNormalDetail(null);
+  }
   if(view || searchSurface!=="gallery")artistPage.suspend();
   else if(!searchPending && !pageHistory?.status().restoring)artistPage.resume();
   for (const name of ["download", "history", "account", "discovery", "reverse"]) $(`#${name}Page`).hidden = name !== view;
@@ -2889,7 +2603,7 @@ function openDownloadPage() {
 
 function navigatePrimary(hash) {
   const returnToDownload = hash === "#detail" && basketPageOpen() && activeWorkspace === "download";
-  preparePageNavigation({keepNormalRead: returnToDownload});
+  preparePageNavigation({keepNormalRead: hash === "#detail" && activeWorkspace === "download"});
   if (returnToDownload) {
     closeAllViewer();
     closeBasketPage();
@@ -2907,7 +2621,7 @@ function navigatePrimary(hash) {
     setWorkspace(null);
     if (hash === "#home") window.scrollTo({top: 0, behavior: "instant"});
     else $(hash).scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-    if(hash==="#gallery" && galleryIntent && browseOptions.automatic())void startGalleryLoad();
+    if(hash==="#gallery" && galleryIntent && (browseOptions.automatic() || canResumeArtist()))void startGalleryLoad();
   }
 }
 
@@ -2928,6 +2642,7 @@ function closeLibrary({record=true}={}) {
   const target = workspaceReturn;
   workspaceReturn = null;
   setWorkspace(target);
+  if(record && !target && searchSurface==="gallery" && canResumeArtist())void startGalleryLoad();
 }
 
 $("#navHistory").onclick = () => openLibrary("history");
@@ -2945,34 +2660,44 @@ $("#basketEntry").onclick = openBasketFromNavigation;
 $("#historyBack").onclick = closeLibrary;
 $("#downloadBack").onclick = () => navigatePrimary("#gallery");
 
+function availableDetail(item) {
+  if (!item || item.source !== "pixiv") return item;
+  if (staleBasketPreviewIds.has(String(item.id)) || workspaceSync.pageCheck(item.id)) return null;
+  const selected = selection.get(item.id)?.item;
+  if (selected?.pageImages && item.pageImages) return selected;
+  if (selected && selected.pages !== item.pages) return null;
+  return item.pageImages ? item : null;
+}
+
 async function select(index,suppliedItem=null,suppliedContext=null,{restoring=false}={}) {
-  let item = suppliedItem || items[index];
+  const item = suppliedItem || items[index];
   if (!item) return;
   const parent=restoring?null:preparePageNavigation();
   contextReturns.detail={key:parent?.key ?? capturePageIdentity().key};
   clearDetail("正在加载作品详情…");
   closeAllViewer();
   invalidateDetailView();
-  const controller = normalDetail.controller = new AbortController();
-  const detailContext = { ...(suppliedContext || activeSearchContext) };
   normalDetail.artworkId = item.id;
-  normalDetail.context = detailContext;
+  normalDetail.context = { ...(suppliedContext || activeSearchContext) };
   normalDetail.pageOffset = 0;
   normalDetail.loadedAt = 0;
+  return loadNormalDetail(availableDetail(item), restoring);
+}
 
+async function loadNormalDetail(item, restoring = false) {
+  const controller = normalDetail.controller = new AbortController();
   announceToast("");
   $("#dTitle").textContent = "正在加载作品详情…";
   $("#deck").innerHTML = '<p class="loading-state">正在读取作品信息</p>';
   $("#download").disabled = true;
 
   try {
-    if (item.source === "pixiv" && (!item.pageImages || staleBasketPreviewIds.has(String(item.id)) || workspaceSync.pageCheck(item.id))) {
-      item = await readArtworkDetail(item.id,{ signal: controller.signal });
+    if (!item) {
+      item = await readArtworkDetail(normalDetail.artworkId,{ signal: controller.signal });
       if (controller.signal.aborted) return;
       rememberArtworkDetail(item);
     }
-    if (controller.signal.aborted) return;
-    renderDetail(item, index, detailContext);
+    renderDetail(item, normalDetail.context);
   } catch (error) {
     if (restoring) throw error;
     if (controller.signal.aborted) return;
@@ -3004,14 +2729,39 @@ function currentDownloadPages(item) {
 }
 
 const detailHdCache=createDetailImageCache({fetchBytes:(url,options)=>fetchBytes(url,{...options,cache:"no-store"},60000)});
-let previewSizeWrite=Promise.resolve();
 const imageViewer=createImageViewer({dialog:$("#imageViewer"),cache:detailHdCache,showDialog:showAppDialog,report:announceToast,
   loadItem:(id,{refresh=false,...options}={})=>readArtworkDetail(id,options,refresh),
-  sizeChanged:value=>{
-    const saving=previewSizeWrite.then(()=>cloudControls.savePreferences({previewSize:value}));
-    previewSizeWrite=saving.catch(error=>announceToast(error.message));
-    return saving;
-  }});
+  sizeChanged:value=>cloudControls.savePreferences({previewSize:value})});
+const appUpdates = createAppUpdates({
+  root: $("[data-account-settings]"), request: fetchJson, report: announceToast,
+  async openUpdates() {
+    const category = $('[data-settings-category="updates"]');
+    category.click();
+    await openAccount("settings");
+    if (activeWorkspace === "account") {
+      $("#accountPage").scrollTop = 0;
+      category.focus({preventScroll: true});
+      queueNavigationRecord();
+    }
+  },
+  beforeRestart: () => prepareDesktopExit({update: true}),
+  cancelRestart: owner => cancelDesktopExit(owner),
+});
+const desktopExit = createDesktopExit({
+  selection, downloads, isSearching: () => searchPending || artistLoads.busy,
+  cancelSearch: () => { cancelActiveSearch(); artistLoads.clear(); },
+  cloud: cloudControls, workspace: workspaceSync,
+  settings: {
+    浏览顺序: browseOptions, 界面主题: mokuTheme, 预览尺寸: imageViewer,
+    "Pixiv 浏览设置": pixivDisplayView, 搜图设置: sourceSearchView, 请求模式: requestPolicy, 更新设置: appUpdates,
+  },
+  forms: [settingsView, sourceSearchView],
+  showDialog: showAppDialog, report: message => showTaskDock("暂时无法退出", message, 5000),
+});
+const {prepare: prepareDesktopExit, cancel: cancelDesktopExit} = desktopExit;
+globalThis.mokuPrepareDesktopClose = desktopExit.close;
+globalThis.mokuDesktopCloseUnavailable = desktopExit.unavailable;
+
 globalThis.openListPreview=(item,image)=>{
   if(!item || !image?.naturalWidth){announceToast("预览图尚未加载完成，请稍后再试");return;}
   imageViewer.open({item,preview:image.currentSrc || image.src});
@@ -3021,7 +2771,7 @@ function detailView(prefix, deck, position) {
   return createArtworkDetailView({
     detail: prefix === "d" ? normalDetail : basketDetail,
     noticeBefore:prefix==="d"?$("#toast"):null,
-    isDownloaded: item => prefix === "d" && detailDownloadProgress?.status === "success" && String(detailDownloadProgress.artworkId) === String(item.id),
+    isDownloaded: item => prefix === "d" && progressForArtwork(item)?.status === "success",
     fields: Object.fromEntries(names.map(name => [name, $(`#${prefix}${name}`)])),
     escape: esc,
     openOfficial:(id,event)=>{
@@ -3055,12 +2805,11 @@ function renderSingleDownloadOptions(item, preserve = false) {
   $("#format").value = formats.some(option => option.id === format) ? format : formats[0]?.id || "source";
 }
 
-function renderDetail(item, index, detailContext = activeSearchContext) {
+function renderDetail(item, detailContext) {
   normalDetail.loadedAt = Date.now();
   normalDetailView.reset();
   normalDetail.artworkId = item.id;
   normalDetail.needsRender = false;
-  selection.remember(item);
   normalDetail.item = item;
   normalDetail.context = { ...detailContext };
   normalDetail.pageOffset = 0;
@@ -3092,7 +2841,7 @@ function bindCollectionPageInputs(pagesRoot, item) {
   pagesRoot.querySelectorAll("[data-collection-page]").forEach((box) => {
     box.onchange = () => {
       const page = Number(box.dataset.collectionPage);
-      const result = selection.setPage(String(item.id), page, box.checked, detailSelectionOrigin(item));
+      const result = selection.setPage(item, page, box.checked, detailSelectionOrigin(item));
       if (!result.accepted) {
         box.checked = selection.isPageSelected(item.id, page);
         if (result.reason !== "locked") reportSelectionRejection(result);
@@ -3169,7 +2918,7 @@ function renderViewerWindow(item) {
 }
 
 function openAllViewer({restoring=false}={}) {
-  const parent=restoring?null:preparePageNavigation();
+  const parent=restoring?null:preparePageNavigation({keepNormalRead:basketPageOpen()});
   contextReturns.viewer={key:parent?.key ?? capturePageIdentity().key};
   const detail = activeDetail();
   const current = detail.item && String(detail.item.id) === String(detail.artworkId) ? detail.item : null;
@@ -3277,10 +3026,7 @@ function closeBasketPage() {
   $("#basketPageMore").hidden = true;
   $("#basketViewAll").hidden = true;
   if (!wasOpen) return;
-  if (normalDetail.item) {
-    selection.remember(normalDetail.item);
-    if (normalDetail.needsRender) refreshDetailControls(normalDetail.item, false);
-  }
+  if (normalDetail.item && normalDetail.needsRender) refreshDetailControls(normalDetail.item, false);
   $("#collectionPages").querySelectorAll("[data-collection-page]").forEach(box => {
     box.checked = selection.isPageSelected(normalDetail.item?.id, Number(box.dataset.collectionPage));
   });
@@ -3551,142 +3297,10 @@ function loadBasketThumbnails() {
 
 function selectedGroups() {
   return selection.snapshot().map(row => ({
-    id: row.id,
+    id: row.id, workType: row.item.workType,
     pages: [...row.pages].sort((a, b) => a - b),
     context: row.context,
   }));
-}
-
-function contextKey(context) {
-  return `${context?.kind || "tags"}\u0000${context?.value || ""}`;
-}
-
-function planContextDownloadChunks(groups) {
-  const buckets = new Map();
-  for (const group of groups) {
-    const key = contextKey(group.context);
-    if (!buckets.has(key)) buckets.set(key, { context: group.context, groups: [] });
-    buckets.get(key).groups.push({ id: group.id, pages: group.pages });
-  }
-  return [...buckets.values()].flatMap(bucket => {
-    const chunks = [];
-    let images = [];
-    const flushImages = () => {
-      chunks.push(...planDownloadChunks(images, DOWNLOAD_BATCH_IMAGE_PAGES[requestPolicyMode]));
-      images = [];
-    };
-    for (const group of bucket.groups) {
-      if (["illustration", "manga"].includes(selection.get(group.id)?.item.workType)) {
-        images.push(group);
-      } else {
-        flushImages();
-        chunks.push(...planDownloadChunks([group]));
-      }
-    }
-    flushImages();
-    return chunks.map(chunk => ({...chunk, context: bucket.context}));
-  });
-}
-
-function groupsForProgress(chunks) {
-  const groups=new Map();
-  for(const chunk of chunks)for(const group of chunk.groups){
-    if(!groups.has(group.id))groups.set(group.id,new Set());
-    for(const page of group.pages)groups.get(group.id).add(page);
-  }
-  return [...groups].sort(([a],[b])=>String(a).localeCompare(String(b))).map(([id,pages])=>({id,pages:[...pages].sort((a,b)=>a-b)}));
-}
-function prepareDownloadTask(chunks, taskOptions, previousTask) {
-  // An existing task keeps its actual chunks, request IDs and naming rule.
-  // Transfer mode and preset selection can change while that task is paused.
-  const pages = chunks.flatMap(chunk => chunk.groups.flatMap(group =>
-    group.pages.map(page => [group.id, page, contextKey(chunk.context)])));
-  const signature = JSON.stringify({pages, taskOptions}, (key, value) => key === "namingRule" ? undefined : value);
-  if (previousTask?.remainingChunks.length && previousTask.signature === signature) {
-    return previousTask;
-  }
-  return {
-    id: nextDownloadRequestId(),
-    kind: taskOptions.endpoint ? "single" : "batch",
-    chunkPolicy: "animation-artwork-v1",
-    taskOptions: JSON.parse(JSON.stringify(taskOptions)),
-    signature,
-    selectionKey:taskOptions.endpoint?null:JSON.stringify(groupsForProgress(chunks)),
-    authorizationRevision: downloadAuthorizationRevision,
-    remainingChunks: chunks.map((chunk) => ({ ...chunk, context: chunk.context || {kind: "tags", value: "原创"}, requestId: nextDownloadRequestId() })),
-    savedCount: 0,
-    fileCount: 0,
-    firstSaved: "",
-    cleanupPending: false,
-    historyWarning: false,
-    catalogWarning: false,
-    skippedCount: 0,
-    completedBatches: 0,
-    totalBatches: chunks.length,
-  };
-}
-
-function nextDownloadRequestId() {
-  return globalThis.crypto?.randomUUID?.() || `download-${nextSearchRequestId()}`;
-}
-
-async function waitForDownloadCooldown(task, seconds) {
-  const running = activeDownload;
-  if (!running || running.task !== task) throw new Error("下载状态已更新，请重新读取任务");
-  running.cooldownUntil = performance.now() + seconds * 1000;
-  try {
-    while (performance.now() < running.cooldownUntil) {
-      if (running.pauseRequested) throw Object.assign(new Error("下载已暂停"), {paused: true});
-      if (task.authorizationRevision !== downloadAuthorizationRevision) throw new Error("Pixiv 账户状态已变更，请重新确认下载");
-      if (requestBlockedKind) throw new Error("Pixiv 要求完成登录或页面验证，请处理后继续任务");
-      await new Promise(resolve => setTimeout(resolve, 200));
-    }
-  } finally { running.cooldownUntil = 0; }
-}
-
-async function fetchDownloadResult(request, chunk, task) {
-  const body = JSON.stringify({ ...request.body, requestId: chunk.requestId,
-    ...(task.persisted ? {queueId: task.id, scope: workspaceSync.scope} : {}) });
-  let timeoutRetries = 0;
-  let cooldownRetries = 0;
-  let observeOnly = false;
-  while (true) {
-    if (task.authorizationRevision !== downloadAuthorizationRevision) {
-      throw new Error("Pixiv 账户状态已变更，下载已中断，请重新发起");
-    }
-    let data;
-    try {
-      data = await fetchJson(request.endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...(observeOnly ? {"X-MOKU-Download-Probe": "1"} : {}) },
-        body,
-      }, request.timeout);
-    } catch (error) {
-      // A slow local save may outlive the response. Reconnect once using the
-      // same identity; the backend returns pending or the completed result.
-      if (error.errorKind === "upstream_rate_limit" && cooldownRetries++ < 2) {
-        await waitForDownloadCooldown(task, error.retryAfterSeconds);
-        if (activeDownload?.pauseRequested) throw Object.assign(new Error("下载已暂停"), {paused: true});
-        continue;
-      }
-      if (error.timedOut && timeoutRetries++ === 0) {
-        if (activeDownload?.pauseRequested) observeOnly = true;
-        continue;
-      }
-      if (error.requestIdConflict) chunk.requestId = nextDownloadRequestId();
-      throw error;
-    }
-    if (data.inactive) {
-      const paused = Boolean(activeDownload?.pauseRequested);
-      throw Object.assign(new Error(paused ? "下载已暂停，已完成批次保留" : "上一下载尝试已结束，请继续重试此批"), {paused});
-    }
-    if (!data.pending) return data;
-    // Once another owner is active, observe its receipt without starting a
-    // replacement operation if it fails or finishes cancellation.
-    observeOnly = true;
-    const delay = Math.max(250, Math.min(3000, Number(data.retryAfterMs) || 1000));
-    await new Promise((resolve) => setTimeout(resolve, delay));
-  }
 }
 
 function chooseDirectDownload(error) {
@@ -3717,119 +3331,8 @@ function chooseDirectDownload(error) {
   });
 }
 
-async function executeDownloadTask(task, requestForChunk, reportProgress) {
-  const running = {task, chunk: null, pauseRequested: false, pauseInFlight: false, checking: false, startedAt: performance.now()};
-  activeDownload = running;
-  updateDetailDownloadProgress(task,"running");
-  cancelSearchPrefetch();
-  const paused = () => Object.assign(new Error("下载已暂停，已完成批次保留"), {paused: true});
-  const updateStatus = () => {
-    const elapsed = Math.floor((performance.now() - running.startedAt) / 1000);
-    $("#pendingDownloadStatus").textContent = running.pauseRequested
-      ? "正在暂停…"
-      : running.cooldownUntil ? `正在等待 Pixiv 限频冷却 · 剩余 ${Math.max(0, Math.ceil((running.cooldownUntil - performance.now()) / 1000))} 秒 · 可点击暂停`
-      : running.checking ? `正在核对旧任务进度 · 已用 ${elapsed} 秒…`
-      : `已处理 ${task.savedCount} 张 · ${elapsed} 秒`;
-  };
-  updateStatus();
-  renderPendingTasks();
-  const timer = setInterval(updateStatus, 1000);
-  try {
-    if (task.persisted && !task.chunkPolicy) {
-      running.checking = true;
-      updateStatus();
-      while (true) {
-        const state = await writeTaskState("/api/workspace/task/migrate", {id: task.id, scope: workspaceSync.scope}, 30000);
-        if (task.authorizationRevision !== downloadAuthorizationRevision) throw new Error("Pixiv 账户状态已变更，请重新确认下载");
-        if (state.pending) {
-          running.chunk = {requestId: state.requestId};
-          if (running.pauseRequested && !running.pauseInFlight && running.pauseSentForId !== state.requestId) void pauseDownloadTask(task.id);
-          await new Promise(resolve => setTimeout(resolve, 500));
-          continue;
-        }
-        if (state.removed) { pendingTasks.delete(task.id); throw new Error("任务已移除，列表已更新"); }
-        Object.assign(task, state.task);
-        updateDetailDownloadProgress(task,"running");
-        if (task.remainingChunks.length) pendingTasks.set(task.id, task);
-        else pendingTasks.delete(task.id);
-        running.checking = false;
-        running.chunk = null;
-        renderPendingTasks();
-        if (running.pauseRequested && task.remainingChunks.length) throw paused();
-        break;
-      }
-    }
-    delete task.conversionFailure;
-    if (!task.transient && (workspaceSync.ready || task.persisted)) {
-      try {
-        await saveDownloadTask(task);
-        task.persisted = true;
-      } catch (error) {
-        if (!error.taskCapacity || task.persisted || !await chooseDirectDownload(error)) throw error;
-        if (task.authorizationRevision !== downloadAuthorizationRevision) throw new Error("Pixiv 账户状态已变更，请重新确认下载");
-        task.transient = true;
-        task.persisted = false;
-      }
-    }
-    const chunks = task.remainingChunks;
-    for (let index = 0; index < chunks.length; index += 1) {
-      if (running.pauseRequested) throw paused();
-      const chunk = chunks[index];
-      running.chunk = chunk;
-      running.startedAt = performance.now();
-      updateStatus();
-      reportProgress();
-      const request = requestForChunk(chunk);
-      let data;
-      try { data = await fetchDownloadResult(request, chunk, task); }
-      catch (error) {
-        if (running.pauseRequested) throw paused();
-        throw error;
-      }
-      if (task.authorizationRevision !== downloadAuthorizationRevision) throw new Error("Pixiv 账户状态已变更，请重新确认下载");
-      task.savedCount += data.pages ?? chunk.pageCount;
-      task.fileCount += data.saved?.length || 0;
-      task.firstSaved ||= data.saved?.[0] || "";
-      task.cleanupPending ||= Boolean(data.cleanupPending);
-      task.historyWarning ||= Boolean(data.historyWarning);
-      task.catalogWarning ||= Boolean(data.catalogWarning);
-      task.stateWarning ||= Boolean(data.recoveryWarning);
-      task.skippedCount += data.skippedPages || 0;
-      historyView.refresh();
-      dispatchEvent(new Event("moku-download-history-changed"));
-      task.completedBatches += 1;
-      // Advance only after publication succeeds; failures retain this chunk.
-      task.remainingChunks = chunks.slice(index + 1);
-      updateDetailDownloadProgress(task,"running");
-      if (task.persisted) {
-        if (task.remainingChunks.length) await saveDownloadTask(task,null,chunk.requestId);
-        else {
-          try { await saveDownloadTask(task); }
-          catch {
-            task.stateWarning = true;
-            // A lost reply can hide a completed removal. The workspace defers
-            // the read until the download releases the selection controls.
-            if (task.authorizationRevision === downloadAuthorizationRevision && !workspaceSync.needsRestore) {
-              await workspaceSync.restore();
-            }
-          }
-        }
-      }
-    }
-    void refreshDownloadedIndicators();
-    $("#pendingDownloadStatus").textContent = "任务已完成。";
-    updateDetailDownloadProgress(task,"success");
-  } catch (error) {
-    updateDetailDownloadProgress(task,error.paused?"paused":"error");
-    $("#pendingDownloadStatus").textContent = error.paused
-      ? "任务已暂停，已完成批次保留，点击继续后下载。"
-      : `已暂停：${error.message}。再次继续会重试失败的这一批。`;
-    throw error;
-  } finally {
-    clearInterval(timer);
-    activeDownload = null;
-    renderPendingTasks();
-  }
+function downloadTotalPages(task) {
+  return task.savedCount + task.remainingChunks.reduce((sum, chunk) => sum + chunk.pageCount, 0);
 }
 
 function downloadCompletionWarnings(task) {
@@ -3842,20 +3345,31 @@ function savedDownloadPages(task) {
 }
 
 function updateDetailDownloadProgress(task,status) {
+  if (!downloads.owns(task)) return;
   const progress={taskId:task.id,status,done:task.savedCount,
-    total:task.savedCount+task.remainingChunks.reduce((sum,chunk)=>sum+chunk.pageCount,0)};
-  if(task.kind==="single")detailDownloadProgress={...progress,artworkId:task.taskOptions.body.id};
+    total:downloadTotalPages(task)};
+  if(task.kind==="single"){
+    const {id,pages}=task.taskOptions.body;
+    detailDownloadProgress={...progress,artworkId:id,pages};
+  }
   else batchDownloadProgress={...progress,selectionKey:task.selectionKey || null};
   renderDetailDownloadProgress();
+}
+
+function progressForArtwork(item) {
+  if (!item || String(detailDownloadProgress?.artworkId) !== String(item.id)) return null;
+  const pages = currentDownloadPages(item);
+  const progress = detailDownloadProgress;
+  return pages.length === progress.pages.length && pages.every((page,index) => page === progress.pages[index])
+    ? progress : null;
 }
 
 function renderDetailDownloadProgress() {
   const batch=document.body.classList.contains("batch-mode");
   const state=batch
-    ? (batchDownloadProgress && (batchDownloadProgress.selectionKey===JSON.stringify(groupsForProgress([{groups:selectedGroups()}])))
+    ? (batchDownloadProgress && (batchDownloadProgress.selectionKey===downloads.selectionKey(selectedGroups()))
       ? batchDownloadProgress:{status:"idle",done:0,total:selectedPageCount()})
-    : normalDetail.item && String(detailDownloadProgress?.artworkId)===String(normalDetail.item.id)
-      ? detailDownloadProgress : {status:"idle",done:0,total:normalDetail.item?currentDownloadPages(normalDetail.item).length:0};
+    : progressForArtwork(normalDetail.item) || {status:"idle",done:0,total:currentDownloadPages(normalDetail.item).length};
   $("#detailDownloadProgress").setAttribute("aria-label",batch?"采集篮下载进度":"本作品下载进度");
   $("#detailDownloadProgress").dataset.state=state.status;
   $("#downloadProgressResult").textContent=state.status==="success"?"✅":state.status==="error"?"❌":"";
@@ -3873,21 +3387,18 @@ function setDownloadButtonState(button, text, disabled) {
   button.textContent = text;
 }
 
-function setBasketSelectionLocked(locked) {
+function setDownloadSelectionLocked(locked) {
   selection.setLocked(locked);
-  const controls = document.querySelectorAll("[data-select],[data-batch-select],[data-collection-page],#selectAllPage,#clearPageSelection,#clearSelection,#searchForm input,#searchSubmit,#searchForm select,#pagination button");
-  controls.forEach((control) => {
-    if (locked) {
-      control.dataset.basketLockDisabled = String(control.disabled);
+  // Only restore controls disabled by this lock. Pagination may be rebuilt
+  // while a transfer is running, and its new disabled states are authoritative.
+  for (const control of document.querySelectorAll("#searchForm input,#searchForm select,#pagination button")) {
+    if (locked && !control.disabled) {
+      control.dataset.downloadLock = "1";
       control.disabled = true;
-    } else {
-      control.disabled = control.dataset.basketLockDisabled === "true";
-      delete control.dataset.basketLockDisabled;
+    } else if (!locked && control.dataset.downloadLock) {
+      delete control.dataset.downloadLock;
+      control.disabled = false;
     }
-  });
-  if (!locked) {
-    $("#clearSelection").disabled = selection.size === 0;
-    $("#basketEntry").disabled = selection.locked || searchPending;
   }
   updateFloatingChrome();
   syncSearchScopedControls();
@@ -3898,43 +3409,13 @@ function setBasketSelectionLocked(locked) {
   }
 }
 
-function downloadPayload(item) {
-  const downloadContext = normalDetail.context || activeSearchContext;
-  return {
-    endpoint: "/api/pixiv/download",
-    body: { id: item.id, pages: currentDownloadPages(item), ...readDownloadOptions(), context: downloadContext },
-    timeout: 1800000,
-  };
-}
-
 function scrollToResults() {
-  if (!selection.locked && !singleDownloadPending) {
+  if (!selection.locked) {
     closeAllViewer();
     closeBasketPage();
     setWorkspace(null);
   }
   $("#gallery").scrollIntoView({ behavior: "auto" });
-}
-
-function planDownloadChunks(groups, maxPages = DOWNLOAD_CHUNK_PAGES) {
-  const chunks = [];
-  let current = [];
-  let pageCount = 0;
-  for (const group of groups) {
-    for (let offset = 0; offset < group.pages.length;) {
-      if (pageCount >= maxPages || current.length >= DOWNLOAD_CHUNK_ARTWORKS) {
-        chunks.push({ groups: current, pageCount });
-        current = [];
-        pageCount = 0;
-      }
-      const part = { ...group, pages: group.pages.slice(offset, offset + maxPages - pageCount) };
-      current.push(part);
-      pageCount += part.pages.length;
-      offset += part.pages.length;
-    }
-  }
-  if (current.length) chunks.push({ groups: current, pageCount });
-  return chunks;
 }
 
 function openCapacityDialog(targetPage) {
@@ -4014,7 +3495,6 @@ function renderBasketArtworkDetail(item) {
   basketDetail.artworkId = item.id;
   basketDetail.item = item;
   basketDetail.needsRender = false;
-  selection.remember(item);
   basketDetailView.reset();
   showBasketPane("detail");
   $("#basketTitle").textContent = "采集篮 · 作品详情";
@@ -4066,14 +3546,14 @@ $("#basketDownload").onclick = () => {
   showBatchDetail();
 };
 $("#basketClear").onclick = () => {
-  if (contextNavigationLocked() || selection.locked || singleDownloadPending || !batchCandidateItems.length) return;
+  if (contextNavigationLocked() || selection.locked || !batchCandidateItems.length) return;
   showAppDialog($("#basketClearDialog"));
 };
 $("#basketClearCancel").onclick = () => $("#basketClearDialog").close();
 $("#basketClearConfirm").onclick = () => {
   $("#basketClearDialog").close();
   if (contextNavigationLocked() || !basketPageOpen()) return;
-  invalidateDetailView();
+  invalidateDetailView({keepNormalRead: activeWorkspace === "download"});
   if (!clearAllSelection()) return;
   basketDetail.item = null;
   basketDetailView.reset();
@@ -4096,7 +3576,7 @@ $("#clearSelection").onclick = () => {
 $("#openBatch").onclick = openSelectionBasket;
 
 $("#batchDownload").onclick = async () => {
-  if (selection.locked || searchPending || singleDownloadPending) return;
+  if (selection.locked || searchPending) return;
   if (selectedPageCount() > MAX_SELECTED_PAGES) {
     announceToast(`采集篮已超过 ${MAX_SELECTED_PAGES} 张，请取消部分选择后下载`);
     return;
@@ -4106,43 +3586,8 @@ $("#batchDownload").onclick = async () => {
     announceToast("请至少选择一张图片");
     return;
   }
-  let plannedChunks;
-  try {
-    plannedChunks = planContextDownloadChunks(groups);
-  } catch (error) {
-    announceToast(error.message);
-    return;
-  }
-  const button = $("#batchDownload");
-  const taskOptions = readDownloadOptions();
-  const task = prepareDownloadTask(plannedChunks, taskOptions, resumableBatchTask);
-  setDownloadButtonState(button, "准备保存…", true);
-  setBasketSelectionLocked(true);
-  announceToast("");
-  showTaskDock("批量下载", "任务已锁定，正在准备保存…", 0);
-  try {
-    await executeDownloadTask(task, chunk => savedTaskRequest(task, chunk), () => {
-      setDownloadButtonState(button, "正在保存…", true);
-      showTaskDock("批量下载", `已处理 ${task.savedCount} / ${task.savedCount+task.remainingChunks.reduce((sum,chunk)=>sum+chunk.pageCount,0)} 张`, 0);
-    });
-    resumableBatchTask = null;
-    const summary = `已保存 ${savedDownloadPages(task)} 张图片${downloadCompletionWarnings(task)}`;
-    $("#pendingDownloadStatus").textContent=summary;
-    showTaskDock("批量下载完成", summary, task.historyWarning ? 8000 : 3200);
-  } catch (error) {
-    await rememberConversionFailure(task, error);
-    resumableBatchTask = !error.taskConflict && task.authorizationRevision === downloadAuthorizationRevision ? task : null;
-    const prefix = task.savedCount ? `已保存 ${savedDownloadPages(task)} 页；后续` : "批量下载";
-    const retryHint = resumableBatchTask
-      ? `再次点击只继续剩余 ${task.remainingChunks.length} 批。`
-      : "账户状态已变更，请重新确认后发起下载。";
-    const message = error.paused ? `下载已暂停，已保存 ${savedDownloadPages(task)} 页。${retryHint}` : `${prefix}失败：${error.message}。${retryHint}`;
-    $("#pendingDownloadStatus").textContent=message;
-    showTaskDock(error.paused ? "下载已暂停" : "批量下载中断", message, 8000);
-  } finally {
-    setDownloadButtonState(button, "下载已勾选图片", false);
-    setBasketSelectionLocked(false);
-  }
+  const task = downloads.batch(groups, readDownloadOptions(), requestPolicy.mode);
+  return runDownload(task);
 };
 
 addEventListener("keydown", (event) => {
@@ -4161,7 +3606,7 @@ addEventListener("keydown", (event) => {
 
 function updateFormatHint() {
   updateDownloadNamingPreview();
-  if (normalDetail.item?.workType === "ugoira" && !singleDownloadPending) $("#download").textContent = downloadButtonLabel(normalDetail.item);
+  if (normalDetail.item?.workType === "ugoira" && !selection.locked) $("#download").textContent = downloadButtonLabel(normalDetail.item);
 }
 
 $("#format").onchange = updateFormatHint;
@@ -4217,55 +3662,23 @@ $("#download").onclick = async () => {
   const item = normalDetail.item && String(normalDetail.item.id) === String(normalDetail.artworkId)
     ? normalDetail.item
     : selection.get(normalDetail.artworkId)?.item || items.find((row) => row.id === normalDetail.artworkId);
-  if (!item || selection.locked || searchPending || singleDownloadPending) return;
-  if (!currentDownloadPages(item).length) {
+  if (!item || selection.locked || searchPending) return;
+  const pages = currentDownloadPages(item);
+  if (!pages.length) {
     announceToast("请至少勾选一张图片");
     return;
   }
-  const request = downloadPayload(item);
-  const maxPages = ["illustration", "manga"].includes(item.workType) ? DOWNLOAD_BATCH_IMAGE_PAGES[requestPolicyMode] : 1;
-  const chunks = planDownloadChunks([{id:item.id,pages:request.body.pages}], maxPages);
-  const task = prepareDownloadTask(chunks, { endpoint: request.endpoint, body: request.body }, resumableSingleTask);
-  const button = $("#download");
-  singleDownloadPending = true;
-  announceToast("");
-  setDownloadButtonState(button, "正在保存…", true);
-  showTaskDock("正在保存", "正在保存当前作品…", 0);
-  syncSearchScopedControls();
-  try {
-    await executeDownloadTask(task, chunk => savedTaskRequest(task, chunk), () => {
-      setDownloadButtonState(button, "正在保存…", true);
-      showTaskDock("正在保存", `第 ${task.completedBatches + 1}/${task.totalBatches} 批 · 已保存 ${savedDownloadPages(task)} 页`, 0);
-    });
-    resumableSingleTask = null;
-    const summary = `已保存 ${savedDownloadPages(task)} 页，${task.fileCount} 个文件`;
-    $("#pendingDownloadStatus").textContent=`${summary}${task.firstSaved ? `：${task.firstSaved}` : ""}${downloadCompletionWarnings(task)}`;
-    showTaskDock("保存完成", `${summary}${downloadCompletionWarnings(task)}`, task.historyWarning ? 8000 : 3200);
-  } catch (error) {
-    await rememberConversionFailure(task, error);
-    resumableSingleTask = !error.taskConflict && task.authorizationRevision === downloadAuthorizationRevision ? task : null;
-    const retryHint = resumableSingleTask
-      ? `再次点击只继续剩余 ${task.remainingChunks.length} 批。`
-      : "账户状态已变更，请重新确认后发起下载。";
-    $("#pendingDownloadStatus").textContent=error.paused ? `下载已暂停，已保存 ${savedDownloadPages(task)} 页。${retryHint}` : `已保存 ${savedDownloadPages(task)} 页；保存失败：${error.message || "未知错误"}。${retryHint}`;
-    showTaskDock(error.paused ? "下载已暂停" : "保存失败", error.message || "未知错误", 8000);
-  } finally {
-    singleDownloadPending = false;
-    renderPendingTasks();
-    button.textContent = downloadButtonLabel(normalDetail.item);
-    syncSearchScopedControls();
-    void restoreWorkspaceWhenUnlocked();
-  }
+  const task = downloads.single(item, pages, normalDetail.context || activeSearchContext, readDownloadOptions(), requestPolicy.mode);
+  return runDownload(task);
 };
 
 async function syncAuthStatus() {
   const generation = ++authStatusGeneration;
-  const policyRevision = requestPolicyRevision;
-  const policySequence = $("#requestMode").disabled ? null : ++requestPolicyReadSequence;
+  const acceptPolicy = requestPolicy.beginStatusRead();
   try {
     const data = await fetchJson("/api/status", {}, 8000);
     if (generation !== authStatusGeneration) return;
-    if (data.requestPolicy && policySequence === requestPolicyReadSequence && policyRevision === requestPolicyRevision && !$("#requestMode").disabled) applyRequestPolicy(data.requestPolicy);
+    acceptPolicy?.(data.requestPolicy);
     const logged = Boolean(data.loggedIn);
     const authorizationLost = lastKnownLoggedIn === true && !logged;
     const accountGeneration = Number.isInteger(data.authorizationGeneration) ? data.authorizationGeneration : null;
@@ -4278,13 +3691,12 @@ async function syncAuthStatus() {
       && workspaceSync.scope!==data.workspaceScope;
     const scopeAdopted=scopeChanged && !accountChanged && logged===lastKnownLoggedIn
       && data.workspacePriorScope===workspaceSync.scope;
-    const reloadWorkspace = workspaceSync.active
-      && (accountChanged || scopeChanged || (lastKnownLoggedIn !== null && lastKnownLoggedIn !== logged));
+    const loginChanged = lastKnownLoggedIn !== null && lastKnownLoggedIn !== logged;
+    const reloadWorkspace = workspaceSync.active && (accountChanged || scopeChanged || loginChanged);
     if (reloadWorkspace && !scopeAdopted) workspaceSync.reset();
-    if (accountChanged || scopeChanged || (lastKnownLoggedIn !== null && lastKnownLoggedIn !== logged)) {
-      downloadAuthorizationRevision += 1;
-      resumableSingleTask = null;
-      resumableBatchTask = null;
+    // Loss and account switches reset the whole page in handleAuthorizationLoss.
+    if (!authorizationLost && !accountChanged && (scopeChanged || loginChanged)) {
+      downloads.reset();
     }
     lastKnownLoggedIn = logged;
     lastKnownAuthState = data.authState || (logged ? "authorized" : "unauthenticated");
@@ -4320,96 +3732,10 @@ async function syncAuthStatus() {
   }
 }
 
-function applyRequestPolicy(state) {
-  const previousMode = requestPolicyMode;
-  const wasWaiting = requestPolicyWaiting;
-  const modeIndex = REQUEST_MODES.indexOf(state.mode);
-  const modeLabel = REQUEST_MODE_LABELS[modeIndex];
-  const limits = state.downloadLimits;
-  const limit = limits?.[state.mode];
-  requestPolicyMode = state.mode;
-  requestBlockedKind = state.blockedKind || "";
-  requestPolicyWaiting = Boolean(requestBlockedKind || state.cooldownSeconds);
-  $("#requestResume").hidden = !requestBlockedKind;
-  requestCooldownUntil = Date.now() + state.cooldownSeconds * 1000;
-  if (!requestModeEditing) {
-    $("#requestMode").value = modeIndex;
-    $("#requestMode").setAttribute("aria-valuetext", modeLabel);
-  }
-  $("#requestMode").disabled = false;
-  if (limits) {
-    const modeLimits = REQUEST_MODES.map((mode, index) => `${REQUEST_MODE_LABELS[index]} ${limits[mode]} 路`).join("、");
-    $("#guideDownloadLimits").textContent = `静态图并发上限为${modeLimits}，按网络情况自动调整。`;
-  }
-  const modeStatus = limit ? `${modeLabel} · 静态图最多 ${limit} 路，按网络情况自动调整` : modeLabel;
-  $("#requestPolicyStatus").textContent = requestBlockedKind
-    ? "请完成 Pixiv 登录或验证，再继续请求"
-    : state.cooldownSeconds
-    ? `请求冷却 · 剩余 ${state.cooldownSeconds} 秒`
-    : `${modeStatus}${state.queued ? ` · ${state.queued} 项排队` : ""}`;
-  if (state.mode === "safe" || state.cooldownSeconds || requestBlockedKind) cancelSearchPrefetch();
-  else if (previousMode === "safe" || wasWaiting) scheduleSearchPrefetch(activeTagQuery, currentPage, activeSearchFilters, searchGeneration);
-}
-
-async function changeRequestPolicy(update) {
-  const revision = ++requestPolicyRevision;
-  const sequence = ++requestPolicyReadSequence;
-  $("#requestMode").disabled = true;
-  $("#requestResume").disabled = true;
-  try {
-    const state = await fetchJson("/api/network/policy", {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(update),
-    });
-    if (revision === requestPolicyRevision && sequence === requestPolicyReadSequence) applyRequestPolicy(state);
-  } catch (error) {
-    if (revision === requestPolicyRevision) {
-      $("#requestMode").value = REQUEST_MODES.indexOf(requestPolicyMode);
-      $("#requestMode").setAttribute("aria-valuetext", REQUEST_MODE_LABELS[REQUEST_MODES.indexOf(requestPolicyMode)]);
-      $("#requestPolicyStatus").textContent = error.message;
-    }
-  } finally {
-    if (revision === requestPolicyRevision) {
-      $("#requestMode").disabled = false;
-      $("#requestResume").disabled = false;
-      if (sequence !== requestPolicyReadSequence) void refreshRequestPolicy();
-    }
-  }
-}
-
-$("#requestResume").onclick = () => changeRequestPolicy({action: "resume"});
-$("#requestMode").onpointerdown = () => { requestModeEditing = true; };
-$("#requestMode").onblur = $("#requestMode").onpointercancel = () => { requestModeEditing = false; };
-$("#requestMode").oninput = () => {
-  requestModeEditing = true;
-  $("#requestMode").setAttribute("aria-valuetext", REQUEST_MODE_LABELS[Number($("#requestMode").value)]);
-};
-$("#requestMode").onchange = () => {
-  requestModeEditing = false;
-  return changeRequestPolicy({mode: REQUEST_MODES[Number($("#requestMode").value)]});
-};
-
-function refreshRequestPolicy() {
-  if (requestPolicyRefresh) return requestPolicyRefresh;
-  if ($("#requestMode").disabled) return Promise.resolve();
-  const revision = requestPolicyRevision;
-  const sequence = ++requestPolicyReadSequence;
-  requestPolicyRefresh = (async () => {
-    try {
-      const state = await fetchJson("/api/network/policy", {}, 5000);
-      if (sequence === requestPolicyReadSequence && revision === requestPolicyRevision && !$("#requestMode").disabled) applyRequestPolicy(state);
-    } catch (error) {
-      if (sequence === requestPolicyReadSequence && revision === requestPolicyRevision && !$("#requestMode").disabled) $("#requestPolicyStatus").textContent = error.message;
-    } finally {
-      requestPolicyRefresh = null;
-    }
-  })();
-  return requestPolicyRefresh;
-}
-
 const helpDialog = $("#helpDialog");
 $("#helpBtn").onclick = () => {
   showAppDialog(helpDialog);
-  void refreshRequestPolicy();
+  void requestPolicy.refresh();
 };
 const guideTabs = [...helpDialog.querySelectorAll("[data-guide-panel]")];
 function selectGuidePanel(tab) {
@@ -4437,18 +3763,12 @@ helpDialog.addEventListener("close", () => {
   void fetchJson("/api/ui/guide", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({seen: true})})
     .catch(error => announceToast(error.message));
 });
-const initialPolicyRevision = requestPolicyRevision;
-const initialPolicySequence = ++requestPolicyReadSequence;
-void fetchJson("/api/network/policy").then(state => {
-  if (initialPolicySequence === requestPolicyReadSequence && initialPolicyRevision === requestPolicyRevision) applyRequestPolicy(state);
-}).catch(error => {
-  if (initialPolicySequence === requestPolicyReadSequence && initialPolicyRevision === requestPolicyRevision) $("#requestPolicyStatus").textContent = error.message;
-}).finally(() => {
-  if (initialPolicyRevision === requestPolicyRevision) $("#requestMode").disabled = false;
-});
+void requestPolicy.refresh(12000);
 setInterval(() => {
-  if ((!helpDialog.open && !(activeWorkspace==="account" && accountView.snapshot().view==="settings") && !requestPolicyWaiting) || document.hidden || $("#requestMode").disabled) return;
-  void refreshRequestPolicy();
+  if (document.hidden) return;
+  if (requestPolicy.waiting || helpDialog.open || (activeWorkspace === "account" && accountView.snapshot().view === "settings")) {
+    void requestPolicy.refresh();
+  }
 }, 2000);
 $("#networkCheck").onclick = async () => {
   const button = $("#networkCheck");
@@ -4622,7 +3942,7 @@ $("#authDisconnect").onclick=async()=>{
 $("#authMethod").onchange=async event=>{
   const method=event.target.value;
   if(authActionBusy || appConnectionBusy || authMethodConfirmation){syncAppConnection(appConnection);return;}
-  if(contextNavigationLocked() || selection.locked || singleDownloadPending || activeDownload){syncAppConnection(appConnection);showTaskDock("暂不能切换登录方式","请等待当前下载完成。",4000);return;}
+  if(contextNavigationLocked() || selection.locked || downloads.busy){syncAppConnection(appConnection);showTaskDock("暂不能切换登录方式","请等待当前下载完成。",4000);return;}
   const generation=lastKnownAuthorizationGeneration;
   authActionBusy=true;syncAppConnection(appConnection);
   let failure="";

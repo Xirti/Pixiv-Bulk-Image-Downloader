@@ -38,7 +38,9 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
       const delta = edits.get(id) || {pages: new Map(), fields: new Map(), item: new Map()};
       const number = ++sequence;
       if (!after) {
-        for (const page of before.pages) delta.pages.set(page, {number, checked: false});
+        // Record the removal now, even if confirmation is still in flight or its reply is lost.
+        const disputed = pageChecks.get(id)?.pages || [];
+        for (const page of [...before.pages, ...disputed]) delta.pages.set(page, {number, checked: false});
         delta.fields.clear();
         delta.item.clear();
       } else {
@@ -89,7 +91,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
         throw new Error("作品页数发生冲突，当前选择已保留。请打开作品核验详情后重试保存。");
       }
       row.pages = [...pages].sort((a, b) => a - b);
-      if (row.pages.length) merged.set(id, row); else merged.delete(id);
+      merged.set(id, row);
     }
     return [...merged.values()];
   }
@@ -258,9 +260,11 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
   }
 
   function changeRecent(change) {
-    const authorization = getAuthorizationGeneration(), owner = scope;
+    const authorization = getAuthorizationGeneration();
     return enqueue(async token => {
-      if (authorization !== getAuthorizationGeneration() || (owner !== null && scope !== owner))
+      // A confirmed Web session may adopt its account scope while this action waits.
+      // An actual account switch resets the queue and invalidates its token.
+      if (authorization !== getAuthorizationGeneration())
         throw new Error("最近搜索尚未就绪或账号已改变，请重试");
       recentWriter ||= globalThis.crypto?.randomUUID?.() || [Date.now().toString(36), Math.random().toString(36).slice(2).padEnd(14,"0")].join("-");
       pendingRecent.push({authorization, body:{...copy(change), scope, writer:recentWriter, sequence:++recentSequence}});
@@ -293,11 +297,11 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
     });
   }
 
-  function restore() {
-    return enqueue(async token => {
-      if (await load(token) && edits.size) await save(token);
-    });
+  async function restoreAndSave(token) {
+    if (await load(token) && edits.size) await save(token);
   }
+
+  function restore() { return enqueue(restoreAndSave); }
 
   function retry() {
     const basket = recovery || !initialized ? restore() : scheduleSave();
@@ -316,11 +320,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
         if (!ready || pageChecks.get(id) !== check || !observed.has(id)) return;
         await send("/api/workspace/basket/confirm-pages", {method:"POST", headers:{"Content-Type":"application/json"},
           body:JSON.stringify({scope, id, token:check.token, pages})});
-        if (token !== epoch) return;
-        // Removing the work while its detail was being confirmed also removes its disputed pages.
-        const removed = !observed.has(id) && edits.get(id);
-        if (removed) for (const page of check.pages) removed.pages.set(page, {number: sequence, checked:false});
-        if (await load(token) && edits.size) await save(token);
+        if (token === epoch) await restoreAndSave(token);
       });
     },
     restore, changeRecent, retry,

@@ -68,18 +68,20 @@ globalThis.createSearchLifecycle = function ({cancelRequest, pages}) {
     cancelPrefetch(keepPage);
     if (!active) return false;
     active.controller.abort();
-    if (active.pageKey && active.pageKey !== keepPage) pages.cancel(active.pageKey);
+    if (active.task.artistLoad) active.task.artistLoad.cancel();
+    else if (active.pageKey && active.pageKey !== keepPage) pages.cancel(active.pageKey);
     else if (!active.pageKey) void cancelRequest(active.requestId);
     return true;
   }
 
-  function begin(previous, {requestId, pageKey = null}) {
+  function begin(previous, {requestId, pageKey = null, artistLoad = null}) {
     const restore = active?.task.previous || previous;
     cancel(pageKey);
     const controller = new AbortController();
     const entry = {controller, requestId, pageKey, task: null};
     const task = {
       previous: restore,
+      artistLoad,
       signal: controller.signal,
       async read(id, read, adoptedPage = null) {
         controller.signal.throwIfAborted();
@@ -97,14 +99,20 @@ globalThis.createSearchLifecycle = function ({cancelRequest, pages}) {
 
   function finish(task) {
     if (active?.task !== task) return false;
+    task.artistLoad?.release();
     active = null;
     return true;
   }
 
-  function reset() {
+  function reset({detachArtist = false} = {}) {
     const previous = active?.task.previous;
     cancelSort();
-    cancel();
+    if (detachArtist && active?.task.artistLoad) {
+      cancelPrefetch();
+      active.controller.abort();
+    } else {
+      cancel();
+    }
     active = null;
     return previous;
   }
@@ -114,5 +122,52 @@ globalThis.createSearchLifecycle = function ({cancelRequest, pages}) {
     get active() { return active?.task || null; },
     get paging() { return active?.task.page != null ? active.task : sorting?.task; },
     get sorting() { return Boolean(sorting); },
+  };
+};
+
+// Only the current page owns rendering. A linked artist read can outlive that page.
+globalThis.createArtistLoads = function (waitForPromiseOrAbort) {
+  const loads = new Map();
+
+  function acquire(key, intent, refresh) {
+    if (loads.has(key)) return loads.get(key);
+    const controller = new AbortController();
+    let result, latest, listener;
+    const load = {
+      intent, refresh, pending: true,
+      get started() { return Boolean(result); },
+      read(signal, start, progress) {
+        signal.throwIfAborted();
+        listener = progress;
+        if (latest) listener(latest);
+        if (!result) {
+          result = start(controller.signal, state => {
+            latest = state;
+            listener?.(state);
+          }).finally(() => { load.pending = false; });
+        }
+        return waitForPromiseOrAbort(result, signal).finally(() => {
+          if (listener === progress) listener = null;
+        });
+      },
+      release() {
+        if (loads.get(key) === load) loads.delete(key);
+      },
+      cancel() {
+        load.release();
+        if (load.pending) controller.abort();
+      },
+    };
+    loads.set(key, load);
+    // Match the gallery's bounded view cache.
+    if (loads.size > 8) loads.values().next().value.cancel();
+    return load;
+  }
+
+  return {
+    acquire,
+    has: key => loads.has(key),
+    get busy() { return [...loads.values()].some(load => load.pending); },
+    clear() { for (const load of loads.values()) load.cancel(); },
   };
 };

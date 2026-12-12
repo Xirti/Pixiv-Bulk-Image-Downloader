@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
 import stat
 import threading
@@ -15,11 +16,24 @@ LOG = logging.getLogger(__name__)
 
 
 class StaleArtifactError(OSError):
-    """The indexed regular file has been replaced by another object."""
+    """The indexed file is no longer a usable download."""
 
 
 class CatalogSchemaError(ValueError):
     """The local download index was written in an unsupported format."""
+
+
+def _archive_pair(archive: Path, manifest: Path) -> bool:
+    if archive.suffix.lower() != ".zip" or manifest.suffix.lower() != ".json":
+        return False
+    if manifest == archive.with_suffix(".frames.json"):
+        return True
+    # Older publishers numbered each file separately: a (1).zip and
+    # a.frames (2).json. Only the two entries recorded together are considered.
+    collision = r" \([1-9][0-9]{0,4}\)$"
+    stem = re.sub(collision, "", archive.stem)
+    companion = re.sub(collision, "", manifest.stem)
+    return companion == stem + ".frames"
 
 
 def artifact_file_state(path: Path, checked_directories: set[Path] | None = None) -> dict:
@@ -40,6 +54,8 @@ def artifact_file_state(path: Path, checked_directories: set[Path] | None = None
             checked_directories.add(current)
     if not stat.S_ISREG(info.st_mode):
         raise StaleArtifactError("下载文件已变为非普通文件")
+    if not info.st_size:
+        raise StaleArtifactError("下载文件为空")
     return {"path": str(path), "size": info.st_size, "mtime": info.st_mtime_ns}
 
 
@@ -75,21 +91,33 @@ class LocalCatalog:
     _file_state = staticmethod(artifact_file_state)
 
     @staticmethod
-    def _decode_files(encoded: str) -> list[dict]:
+    def _decode_files(encoded: str, directory: str, format: str) -> list[dict]:
+        """Reject inconsistent index entries before either lookup touches disk."""
         try:
             files = json.loads(encoded)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return []
-        if not isinstance(files, list) or not files:
+        if not isinstance(files, list) or len(files) not in (1, 2):
             return []
+        paths = []
         for file in files:
             if (not isinstance(file, dict) or set(file) != {"path", "size", "mtime"}
                     or not isinstance(file["path"], str) or "\0" in file["path"]
-                    or not Path(file["path"]).is_absolute()
-                    or type(file["size"]) is not int or file["size"] < 0
+                    or type(file["size"]) is not int or file["size"] <= 0
                     or type(file["mtime"]) is not int):
                 return []
-        return files
+            path = Path(file["path"])
+            if not path.is_absolute() or ".." in path.parts or os.path.normcase(path.parent) != directory:
+                return []
+            paths.append(path)
+        if len(paths) == 2:
+            return files if format == "source" and _archive_pair(*paths) else []
+        suffix = paths[0].suffix.lower()
+        if format == "source" and suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp"}:
+            return files
+        if format in {"mp4", "gif"} and suffix == "." + format:
+            return files
+        return []
 
     def _present(self, files: list[dict], checked_directories: set[Path] | None = None) -> bool:
         try:
@@ -132,9 +160,8 @@ class LocalCatalog:
             ).fetchall()
         present = {}
         for page, encoded in rows:
-            files = self._decode_files(encoded)
-            if (all(Path(self._directory(Path(file["path"]))).is_relative_to(directory_key) for file in files)
-                    and self._present(files)):
+            files = self._decode_files(encoded, directory_key, format)
+            if self._present(files):
                 present[page] = [Path(file["path"]) for file in files]
         return present
 
@@ -149,15 +176,18 @@ class LocalCatalog:
             return present
         with self._lock, self._connection() as connection:
             placeholders = ",".join("?" for _ in ids)
-            rows = connection.execute(f"SELECT artwork,page,files FROM artifacts WHERE artwork IN ({placeholders})", ids).fetchall()
+            rows = connection.execute(
+                f"SELECT artwork,page,files,directory,format FROM artifacts WHERE artwork IN ({placeholders})"
+                " AND quality IN ('original','regular') AND typeof(page)='integer' AND page>=0", ids,
+            ).fetchall()
         # Only share parent checks within this indicator query. File metadata is
         # always read again; download deduplication uses the strict uncached path.
         checked_directories: set[Path] = set()
-        for artwork, page, encoded in rows:
+        for artwork, page, encoded, directory, format in rows:
             if page in present[artwork]:
                 continue
             try:
-                if self._present(self._decode_files(encoded), checked_directories):
+                if self._present(self._decode_files(encoded, directory, format), checked_directories):
                     present[artwork].add(page)
             except OSError:
                 # Badges are optional. Actual download deduplication still

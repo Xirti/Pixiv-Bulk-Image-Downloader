@@ -122,6 +122,7 @@ class VisitStore:
         try:
             connection.execute("CREATE TABLE IF NOT EXISTS author_seen (owner TEXT, author TEXT, seen TEXT, observed TEXT, touched REAL, PRIMARY KEY(owner,author))")
             connection.execute("CREATE TABLE IF NOT EXISTS author_scopes (owner TEXT, scope TEXT, author TEXT, PRIMARY KEY(owner,scope,author))")
+            connection.execute("CREATE TABLE IF NOT EXISTS feed_seen (owner TEXT, scope TEXT, author TEXT, stamp TEXT, PRIMARY KEY(owner,scope,author))")
         except BaseException:
             connection.close()
             raise
@@ -150,9 +151,14 @@ class VisitStore:
                     markers[author] = observed > seen
         return markers
 
-    def status(self, owner, scope=None, *, authors=None):
+    def status(self, owner, scope=None, *, authors=None, feed_scope=None):
         source = "author_seen"
         filters, params = ["owner=?"], [owner]
+        receipt = "NULL"
+        if feed_scope is not None:
+            source += " LEFT JOIN (SELECT owner,author,stamp FROM feed_seen WHERE scope=?) USING (owner,author)"
+            params.insert(0, feed_scope)
+            receipt = "stamp"
         if scope is not None:
             source += " JOIN author_scopes USING (owner, author)"
             filters.append("scope=?")
@@ -161,14 +167,19 @@ class VisitStore:
             filters.append("author IN (SELECT value FROM json_each(?))")
             params.append(json.dumps(authors))
         with self.lock, closing(self._connect()) as connection:
-            rows = connection.execute(f"SELECT author,seen,observed FROM {source} WHERE " + " AND ".join(filters), params)
-            return {author: {"isNew": observed > seen, "latestObserved": observed} for author, seen, observed in rows}
+            rows = connection.execute(f"SELECT author,seen,observed,{receipt} FROM {source} WHERE " + " AND ".join(filters), params)
+            result = {}
+            for author, seen, observed, stamp in rows:
+                result[author] = {"isNew": observed > seen, "latestObserved": observed}
+                if stamp:
+                    result[author]["feedSeen"] = stamp
+            return result
 
     def mark_seen(self, owner, author):
         with self.lock, closing(self._connect()) as connection, connection:
             connection.execute("UPDATE author_seen SET seen=MAX(seen,observed),touched=? WHERE owner=? AND author=?", (time.time(), owner, author))
 
-    def acknowledge(self, owner, authors, *, verified=()):
+    def acknowledge(self, owner, authors, *, verified=(), feed_scope=None):
         accepted = {}
         with self.lock, closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -176,9 +187,14 @@ class VisitStore:
                 if author not in verified and not connection.execute(
                         "SELECT 1 FROM author_seen WHERE owner=? AND author=? AND observed>=?", (owner, author, stamp)).fetchone():
                     continue
-                connection.execute("INSERT INTO author_seen(owner,author,seen,observed,touched) VALUES(?,?,?,'',?) "
-                    "ON CONFLICT(owner,author) DO UPDATE SET seen=MAX(seen,excluded.seen),touched=excluded.touched",
-                    (owner, author, stamp, time.time()))
+                if feed_scope is not None:
+                    connection.execute("INSERT INTO feed_seen VALUES(?,?,?,?) "
+                        "ON CONFLICT(owner,scope,author) DO UPDATE SET stamp=MAX(stamp,excluded.stamp)",
+                        (owner, feed_scope, author, stamp))
+                else:
+                    connection.execute("INSERT INTO author_seen(owner,author,seen,observed,touched) VALUES(?,?,?,'',?) "
+                        "ON CONFLICT(owner,author) DO UPDATE SET seen=MAX(seen,excluded.seen),touched=excluded.touched",
+                        (owner, author, stamp, time.time()))
                 accepted[author] = stamp
         return accepted
 
@@ -186,6 +202,7 @@ class VisitStore:
         with self.lock, closing(self._connect()) as connection, connection:
             connection.execute("DELETE FROM author_seen WHERE owner=?", (owner,))
             connection.execute("DELETE FROM author_scopes WHERE owner=?", (owner,))
+            connection.execute("DELETE FROM feed_seen WHERE owner=?", (owner,))
 
 
 @dataclass(frozen=True)
@@ -1787,7 +1804,7 @@ class AccountPages:
             feed_scope=scope if self.method()=="app" else "all"
             dates=self.latest_dates(generation,owner,scope,refresh,clear_revision=clear_revision) if check_updates else {}
             scan=self.saved_cache.read(owner,self.method(),["follow-update-scan",feed_scope],clear_revision=clear_revision) or {}
-            result={"dates":dates,"authors":self.visits.status(owner,scope if self.method()=="app" else None) if check_updates else {},
+            result={"dates":dates,"authors":self.visits.status(owner, scope if self.method()=="app" else None, feed_scope=scope) if check_updates else {},
                 "hasMore":bool(scan.get("cursor")) if check_updates else False,"combined":self.method()=="web"}
         elif kind == "works":
             result=self._cached((generation,kind,owner,mode),lambda:self._own_works(owner,profile["workCount"],allow_r18,mode),refresh,clear_revision=clear_revision)

@@ -7,6 +7,12 @@ globalThis.createPreviewImageCache = function ({retainUnused=false,maxImages=Inf
   const decoded=new WeakMap();
   const pending=new Map(),budget=globalThis.mediaBudget;
   const warmReads=new WeakMap();
+  function stopDecode(image){
+    const job=pending.get(image);
+    if(!job)return;
+    pending.delete(image);
+    job.controller.abort();
+  }
   function finishWarm(image,cancel=false){
     const reading=warmReads.get(image);
     if(!reading)return;
@@ -20,7 +26,7 @@ globalThis.createPreviewImageCache = function ({retainUnused=false,maxImages=Inf
     if(warmReads.get(image)!==reading)return false;
     const replace=reading.foreground && image.getAttribute("src")===reading.url && !(image.complete && image.naturalWidth);
     finishWarm(image,cancel && replace);
-    if(replace)image.src=reading.foreground;
+    if(replace){stopDecode(image);image.src=reading.foreground;}
     return Boolean(replace);
   }
   function warmSource(image,source,warm){
@@ -40,11 +46,15 @@ globalThis.createPreviewImageCache = function ({retainUnused=false,maxImages=Inf
     .replace(/[?&]warm=(?:1|account)$/,""));
   function forget(image){
     finishWarm(image,true);
-    for(const consumer of pending.get(image) || [])consumer.retire();
+    stopDecode(image);
     budget?.forget(image);image.removeAttribute("src");image.remove();
   }
-  function track(images,identity,image){budget?.track(image,()=>{if(images.get(identity)===image)images.delete(identity);},
-    {priority,busy:()=>pending.has(image)});}
+  function track(images,identity,image){
+    budget?.track(image,()=>{
+      finishWarm(image,true);
+      if(images.get(identity)===image)images.delete(identity);
+    },{priority,busy:()=>pending.has(image)});
+  }
   function drop(key){
     for(const image of pages.get(key).values())forget(image);
     pages.delete(key);
@@ -89,6 +99,7 @@ globalThis.createPreviewImageCache = function ({retainUnused=false,maxImages=Inf
         if(first)void promoteRead(reading.id,reading.controller.signal).catch(()=>fallbackWarm(image,reading,true));
       }else if(source && (!sameSource || !image.naturalWidth && previous!==source)){
         finishWarm(image,true);
+        stopDecode(image);
         image.src=source;
       }
       // Keep runtime listeners, but route retries using the current card's data.
@@ -127,6 +138,42 @@ globalThis.createPreviewImageCache = function ({retainUnused=false,maxImages=Inf
   }
   function prune(retained){for(const key of pages.keys())if(!retained.has(key))drop(key);}
   function clear(){for(const key of pages.keys())drop(key);}
+  // One native decode per image source. Each prefetch owns only its wait.
+  async function decode(images,identity,image,signal){
+    const source=image.src;
+    let job=pending.get(image);
+    if(job && job.source!==source){stopDecode(image);job=null;}
+    if(!job){
+      const controller=new AbortController();
+      job={source,controller,readers:0};
+      pending.set(image,job);
+      job.promise=waitForMediaDecode(()=>image.decode(),controller.signal).then(()=>{
+        if(!controller.signal.aborted && image.src===source)decoded.set(image,source);
+      },error=>{
+        if(controller.signal.aborted || image.src!==source)return;
+        console.warn("Background image decode failed",error);
+        if(!image.isConnected && images.get(identity)===image){forget(image);images.delete(identity);}
+      }).finally(()=>{
+        if(pending.get(image)===job)pending.delete(image);
+        budget?.schedule();
+      });
+    }
+    job.readers++;
+    let retire;
+    const stopped=new Promise(resolve=>{retire=resolve;});
+    const abort=()=>{
+      retire();
+      job.readers--;
+      if(job.readers || pending.get(image)!==job)return;
+      stopDecode(image);
+      if(image.src===source && !image.isConnected && !image.complete && images.get(identity)===image){
+        forget(image);images.delete(identity);
+      }
+    };
+    signal.addEventListener("abort",abort,{once:true});
+    try{await Promise.race([job.promise,stopped]);}
+    finally{signal.removeEventListener("abort",abort);}
+  }
   async function prepare(key,items,signal,{limit=12,warm="1"}={}){
     let images=pages.get(key);if(!images){images=new Map();pages.set(key,images);}
     let cursor=0;
@@ -135,11 +182,11 @@ globalThis.createPreviewImageCache = function ({retainUnused=false,maxImages=Inf
         const item=items[cursor++],identity=String(item.id);
         if(!item.thumb)continue;
         let image=images.get(identity);
-        if(image && cachedSource(image)!==imageSourceKey(item.thumb)){
+        if(image && (image.dataset.suspendedSrc || image.complete && !image.naturalWidth || cachedSource(image)!==imageSourceKey(item.thumb))){
+          // A suspended or failed mounted image still belongs to its card.
           if(image.isConnected)continue;
           forget(image);images.delete(identity);image=null;
         }
-        if(image?.complete && !image.naturalWidth){forget(image);images.delete(identity);image=null;}
         if(image?.complete && image.naturalWidth>0 && decoded.get(image)===image.src){
           track(images,identity,image);continue;
         }
@@ -147,31 +194,8 @@ globalThis.createPreviewImageCache = function ({retainUnused=false,maxImages=Inf
           image=new Image();image.dataset.previewArtwork=identity;image.alt=item.title;image.decoding="async";
           image.src=warmSource(image,item.thumb,warm);images.set(identity,image);
         }
-        let consumers=pending.get(image);
-        if(!consumers){consumers=new Set();pending.set(image,consumers);}
-        let retire;
-        const stopped=new Promise(resolve=>{retire=resolve;});
-        const consumer={signal,retire};consumers.add(consumer);track(images,identity,image);
-        const decodingSource=image.src;
-        const abort=()=>{
-          retire();
-          if(image.src===decodingSource && !image.isConnected && !image.complete && [...consumers].every(reader=>reader.signal.aborted)
-              && images.get(identity)===image){forget(image);images.delete(identity);}
-        };
-        signal.addEventListener("abort",abort,{once:true});
-        // Removing src can leave Image.decode() pending in WebView/Chromium.
-        try{await Promise.race([image.decode().then(()=>{if(image.src===decodingSource)decoded.set(image,decodingSource);}),stopped]);}
-        catch(error){
-          if(!signal.aborted)console.warn("Background image decode failed",error);
-          if(!signal.aborted && image.src===decodingSource && images.get(identity)===image && !image.isConnected
-              && ![...consumers].some(reader=>reader!==consumer && !reader.signal.aborted)){
-            forget(image);images.delete(identity);
-          }
-        }
-        finally{
-          consumers.delete(consumer);if(!consumers.size)pending.delete(image);
-          signal.removeEventListener("abort",abort);budget?.schedule();
-        }
+        track(images,identity,image);
+        await decode(images,identity,image,signal);
       }
     }
     await Promise.all([worker(),worker()]);

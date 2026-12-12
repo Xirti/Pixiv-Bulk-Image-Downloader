@@ -8,6 +8,7 @@ globalThis.createAppUpdates=function({root,request,beforeRestart,cancelRestart,r
   const channel=root.querySelector("[data-update-channel]"),automatic=root.querySelector("[data-update-automatic]");
   const progress=root.querySelector("[data-update-progress]");
   let state=null,reading=false,acting=false,timer=null,sequence=0,announced=null;
+  let settingsWrite=null;
   const busy=()=>state && ["checking","downloading","verifying","restarting"].includes(state.phase);
   function scheduleRead(delay){
     if(timer!==null)clearTimeout(timer);
@@ -50,9 +51,14 @@ globalThis.createAppUpdates=function({root,request,beforeRestart,cancelRestart,r
   }
   async function act(action,extra={}){
     if(!beginAction())return;
-    try{state=await request("/api/updates",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action,...extra})});}
+    try{
+      const response=request("/api/updates",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action,...extra})});
+      // Exit must see a rejected settings write even though this handler reports it.
+      if(action==="configure")settingsWrite=response;
+      state=await response;
+    }
     catch(error){report(error.message);}
-    finally{acting=false;if(state)render();}
+    finally{settingsWrite=null;acting=false;if(state)render();}
   }
   function beginAction(){
     if(acting)return false;
@@ -89,5 +95,5 @@ globalThis.createAppUpdates=function({root,request,beforeRestart,cancelRestart,r
   root.querySelector('[data-settings-category="updates"]').addEventListener("click",()=>void read());
   new MutationObserver(()=>{if(!root.hidden)void read();}).observe(root,{attributes:true,attributeFilter:["hidden"]});
   void read();
-  return {read};
+  return {read,waitForSave:()=>settingsWrite};
 };

@@ -5,12 +5,12 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
   const defaults={bookmarkDefault:"ask",followDefault:"ask",bookmarkLast:"private",followLast:"private",autoSync:true,syncMinutes:"10",autoRanking:true,autoFollowing:true,autoRecommended:true,saveRoot:"",createFolder:true,mediaMemory:"normal",previewLayout:"adaptive",previewAction:"expand",previewSize:"large",sensitiveMask:"both",autoLoadPages:false,orderTags:"default",orderAuthor:"default",orderUid:"default",orderPid:"default",orderRecommended:"default",orderRanking:"default",showLoadButton:true,updateDots:true};
   let prefs={...defaults},states={bookmark:new Map(),follow:new Map()},syncState={},owner=null;
   let epoch=0,sessionKey="",settingsPromise=null,prefsLoaded=false,hydration=null,hydrationAgain=null,hydratingKey="",timer=null,syncError="";
-  let popup=null,anchor=null,popupVersion=0,syncBusy=false,lastSyncAttempt=0,syncTurn=0;
+  let popup=null,anchor=null,popupVersion=0,checkingDefault=null,syncBusy=false,lastSyncAttempt=0,syncTurn=0;
   let autoNotBefore=0,syncRequest=null,syncJob=null,syncVersion=0;
   let cacheRevision;
   let clearing=false,clearJob=null,accountPrepared=false,auxiliaryBusy=false,auxiliaryCompleted=0,auxiliaryError="";
-  let preferenceWrites=Promise.resolve();
-  let sessionEpoch=0,settingsRevision=-1;
+  let preferenceWrites=Promise.resolve(),saveBatch=null;
+  let sessionEpoch=0,settingsRevision=-1,namingStamp;
   let initialSync=null,initialSyncReady=false,settingsRetryAt=0;
   let updatesBusy=false,lastUpdateCheck=0,updatesRemaining=false;
   const busy=new Set(),manual=new Set(),restart=new Set();
@@ -63,7 +63,7 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
     popup.style.left=`${Math.max(8,Math.min(innerWidth-box.width-8,rect.right-box.width))}px`;
     popup.style.top=`${Math.max(8,Math.min(innerHeight-box.height-8,rect.bottom+8))}px`;
   }
-  function notifySettings(){preferencesChanged({...prefs},{...structuredClone(syncState),error:syncError || [...scanFailures.values()][0]?.message,preparationNotice:auxiliaryError,manual:manual.size>0,preparing:auxiliaryBusy,prepared:auxiliaryCompleted,clearing,requesting:syncBusy},prefsLoaded);}
+  function notifySettings(){preferencesChanged({...prefs},{...structuredClone(syncState),error:syncError || [...scanFailures.values()][0]?.message,preparationNotice:auxiliaryError,manual:manual.size>0,preparing:auxiliaryBusy,prepared:auxiliaryCompleted,clearing,requesting:syncBusy},prefsLoaded,namingStamp);}
   async function prepareAccountData(options){
     const revision=epoch,generation=session().generation;
     if(auxiliaryBusy || clearing || !session().logged)return;
@@ -82,7 +82,7 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
   function adoptPreferences(data){
     if(!Number.isSafeInteger(data.settingsRevision) || data.settingsRevision<0)throw new Error("设置版本无效，请刷新页面");
     if(data.settingsRevision<settingsRevision)return;
-    prefs=data.settings;settingsRevision=data.settingsRevision;prefsLoaded=true;
+    prefs=data.settings;settingsRevision=data.settingsRevision;namingStamp=data.namingStamp;prefsLoaded=true;
   }
   async function loadPreferences(requireFresh=false){
     const revision=sessionEpoch,generation=session().generation;
@@ -101,11 +101,42 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
     if(!settingsPromise){let pending;pending=loadPreferences().finally(()=>{if(settingsPromise===pending)settingsPromise=null;});settingsPromise=pending;}
     return settingsPromise;
   }
-  function savePreferences(patch){
+  // Settings writes are serialized, but a cache clear can finish independently.
+  // Keep failures only for the overlapping operations, until their last write settles.
+  function trackSave(promise,fields){
+    const batch=saveBatch??={pending:new Set(),failures:new Map()};
+    batch.pending.add(promise);
+    const finish=error=>{
+      for(const field of fields){
+        if(error)batch.failures.set(field,error);
+        else batch.failures.delete(field);
+      }
+      batch.pending.delete(promise);
+      if(!batch.pending.size && saveBatch===batch)saveBatch=null;
+    };
+    return promise.then(()=>finish(),finish);
+  }
+  async function settled(){
+    const batch=saveBatch;
+    if(!batch)return;
+    while(batch.pending.size)await Promise.allSettled(batch.pending);
+    if(batch.failures.size)throw batch.failures.values().next().value;
+  }
+  function savePreferences(patch,expectedNamingStamp=namingStamp){
     const revision=sessionEpoch,generation=session().generation;
-    const pending=preferenceWrites.catch(()=>{}).then(async()=>{
+    const pending=preferenceWrites.then(async()=>{
       if(!sameSession(revision,generation))throw new Error("账号已改变，请重新打开设置");
-      const data=await post("/api/settings",{settings:patch},20000);
+      const payload={settings:patch};
+      if(patch.downloadNaming)payload.expectedNamingStamp=expectedNamingStamp;
+      let data;
+      try{data=await post("/api/settings",payload,20000);}
+      catch(error){
+        if(error.errorKind==="naming_conflict" && sameSession(revision,generation)){
+          adoptPreferences(error.cloudState);
+          notifySettings();
+        }
+        throw error;
+      }
       if(!sameSession(revision,generation))throw new Error("账号已改变，请重新打开设置");
       const wasAutomatic=prefs.autoSync;
       const detectedUpdates=prefs.autoFollowing;
@@ -115,11 +146,18 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
       if(!sameSession(revision,generation))throw new Error("账号已改变，请重新打开设置");
       if(!wasAutomatic && prefs.autoSync){accountPrepared=false;auxiliaryCompleted=0;void tick();}
       if(!detectedUpdates && prefs.autoFollowing){lastUpdateCheck=0;void tick();}
+      // A newer read can supersede this receipt. Compare only the fields this save committed.
+      if(data.settingsRevision<settingsRevision){
+        if(patch.downloadNaming && data.namingStamp!==namingStamp){
+          throw Object.assign(new Error("其他窗口已修改命名预设，请核对本窗口的改动。"),{errorKind:"naming_conflict"});
+        }
+        if(Object.keys(patch).some(key=>key!=="downloadNaming" && data.settings[key]!==prefs[key])){
+          throw Object.assign(new Error("其他窗口已修改本次保存的设置，请核对后重试。"),{errorKind:"settings_conflict"});
+        }
+      }
       return {...prefs};
     });
-    preferenceWrites=pending;
-    const release=()=>{if(preferenceWrites===pending)preferenceWrites=Promise.resolve();};
-    pending.then(release,release);
+    preferenceWrites=trackSave(pending,Object.keys(patch));
     return pending;
   }
   function visibleTargets(){
@@ -230,7 +268,8 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
         popup.querySelector("[data-cloud-error]").textContent=error.message;
       }else report(error.message);
     }finally{
-      if(revision===epoch){busy.delete(targetKey);paint();
+      // Clearing the cache invalidates displayed state, not the outstanding write.
+      if(sameSession(authorization,generation)){busy.delete(targetKey);paint();
         if(popup && version===popupVersion)popup.querySelectorAll("button,input").forEach(control=>control.disabled=false);}
     }
   }
@@ -307,11 +346,15 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
       void mutate(kind,id,get(kind,id),true,unresolved.privacy,unresolved.tags,version);
       return;
     }
+    // This click can submit without another dialog. Keep the exit guard active during the read.
+    checkingDefault=version;
     try{
       if(!await loadPreferences(true))return;
     }catch(error){
       if(current())report(`默认范围读取失败：${error.message}`);
       return;
+    }finally{
+      if(checkingDefault===version)checkingDefault=null;
     }
     if(!current())return;
     const state=get(kind,id),privacy=prefs[kind+"Default"];
@@ -369,14 +412,15 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
     if(clearing)throw new Error("正在清除当前账号缓存");
     const job={generation:session().generation};
     clearing=true;clearJob=job;
-    job.result=clearAccountCache(job);
-    return job.result;
+    const result=clearAccountCache(job);
+    trackSave(result,["clearCache"]);
+    return result;
   }
   async function clearAccountCache(job){
     const {generation}=job;
     let completed=false;
     notifySettings();
-    epoch++;close();manual.clear();restart.clear();busy.clear();hydration=null;hydrationAgain=null;
+    epoch++;close();manual.clear();restart.clear();hydration=null;hydrationAgain=null;
     paint();
     if(updatesBusy)lastUpdateCheck=0;
     updatesBusy=false;auxiliaryBusy=false;
@@ -432,8 +476,9 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
     const value=session(),next=JSON.stringify([value.logged,value.generation,value.method]);
     if(next===sessionKey)return;
     sessionKey=next;epoch++;sessionEpoch++;close();busy.clear();pendingWrites.clear();manual.clear();restart.clear();
-    preferenceWrites=Promise.resolve();
+    preferenceWrites=Promise.resolve();saveBatch=null;
     settingsRevision=-1;
+    namingStamp=undefined;
     cacheRevision=undefined;
     hydration=null;hydrationAgain=null;syncBusy=false;syncRequest=null;syncJob=null;clearing=false;clearJob=null;
     updatesBusy=false;lastUpdateCheck=0;updatesRemaining=false;
@@ -487,13 +532,7 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
       node.nodeType===1 && (node.matches(selector) || node.querySelector(selector))))){paint();schedule();}
   }).observe(document.body,{subtree:true,childList:true});
   setInterval(()=>{void tick();},5000);
-  return {get busy(){return busy.size>0;},canPrepareBackground:()=>!clearing && Date.now()>=autoNotBefore,
-    async settled(){
-      let preferences, clearing;
-      do {
-        preferences=preferenceWrites;clearing=clearJob;
-        await Promise.all([preferences, clearing?.result]);
-      } while(preferences!==preferenceWrites || (clearJob && clearJob!==clearing));
-    },
+  return {get busy(){return busy.size>0 || checkingDefault===popupVersion;},canPrepareBackground:()=>!clearing && Date.now()>=autoNotBefore,
+    settled,
     setSession,hydrate,refresh,clearCache,savePreferences,ready,getPreferences:()=>({...prefs}),getSync:()=>structuredClone(syncState)};
 };

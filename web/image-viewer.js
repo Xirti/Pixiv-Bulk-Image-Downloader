@@ -26,7 +26,7 @@ globalThis.createImageViewer=function({dialog,cache,showDialog,report,loadItem,s
   dialog.querySelectorAll("[data-stage-size]").forEach(button=>button.onclick=()=>{
     const sizes=["small","medium","large"],next=sizes[sizes.indexOf(size)+Number(button.dataset.stageSize)];
     if(!current || !next)return;
-    current.manualSize=true;size=next;sizeDraft={value:next,saving:false};paintSize();
+    current.manualSize=true;size=next;sizeDraft={value:next};paintSize();
   });
   function setSize(value){
     preferredSize=value;sizeRevision++;
@@ -34,11 +34,15 @@ globalThis.createImageViewer=function({dialog,cache,showDialog,report,loadItem,s
   }
   async function saveSize(){
     const draft=sizeDraft;
-    if(!draft || draft.saving)return;
-    draft.saving=true;
+    if(!draft)return;
+    if(draft.saving)return draft.saving;
     const before=sizeRevision;
-    try{await sizeChanged(draft.value);}
-    catch{draft.saving=false;return;}
+    draft.saving=Promise.resolve(sizeChanged(draft.value));
+    try{await draft.saving;}
+    catch(error){
+      if(error.errorKind!=="settings_conflict")draft.saving=null;
+      throw error;
+    }
     if(before===sizeRevision)preferredSize=draft.value;
     if(sizeDraft!==draft)return;
     sizeDraft=null;
@@ -205,7 +209,8 @@ globalThis.createImageViewer=function({dialog,cache,showDialog,report,loadItem,s
     if(!previous)return;
     current=null;revision++;busy=false;displayed=-1;
     cache.unpin();retry.hidden=true;dialog.setAttribute("aria-busy","false");
-    release(previous);image.removeAttribute("src");void saveSize();
+    release(previous);image.removeAttribute("src");
+    void saveSize().catch(error=>report(error.message));
     previous.opener?.isConnected && previous.opener.focus({preventScroll:true});previous.onClose?.();
   }
   function close(){
@@ -221,5 +226,5 @@ globalThis.createImageViewer=function({dialog,cache,showDialog,report,loadItem,s
   dialog.addEventListener("close",()=>{if(!dialog.open)finishClose();});
   window.addEventListener("resize",resize);
   document.addEventListener("visibilitychange",()=>{if(document.hidden)close();});
-  return {open,close,owns:owner=>current?.owner===owner,setSize,clear(){close();cache.clear();}};
+  return {open,close,owns:owner=>current?.owner===owner,setSize,waitForSave:saveSize,clear(){close();cache.clear();}};
 };

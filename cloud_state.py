@@ -16,6 +16,12 @@ class ScanConflictError(ValueError):
     pass
 
 
+class NamingConflictError(ValueError):
+    def __init__(self, current):
+        super().__init__("其他窗口已修改命名预设，本次设置未保存。")
+        self.current = current
+
+
 DEFAULT_MACHINE = {"saveRoot": "", "createFolder": True, "previewLayout":"adaptive",
                    "previewAction":"expand", "previewSize":"large", "sensitiveMask":"both", "autoLoadPages":False,"showLoadButton":True,
                    "orderTags":"default", "orderAuthor":"default", "orderUid":"default", "orderPid":"default",
@@ -208,7 +214,9 @@ class CloudState:
         if scope is not None:
             values.update(validate_preferences(cls._preference_row(db, scope)))
         row = db.execute("SELECT version FROM preference_revision WHERE singleton=1").fetchone()
-        return {"settings": {**DEFAULT_MACHINE, **DEFAULT_ACCOUNT, **values},
+        settings = {**DEFAULT_MACHINE, **DEFAULT_ACCOUNT, **values}
+        naming = json.dumps(settings["downloadNaming"], sort_keys=True, separators=(",", ":"))
+        return {"settings": settings, "namingStamp": hashlib.sha256(naming.encode()).hexdigest(),
                 "settingsRevision": row[0] if row else 0}
 
     def preferences_snapshot(self, scope):
@@ -238,9 +246,14 @@ class CloudState:
     def save_preferences(self, scope, changes):
         return self.save_preferences_snapshot(scope, changes)["settings"]
 
-    def save_preferences_snapshot(self, scope, changes):
+    def save_preferences_snapshot(self, scope, changes, *, expected_naming_stamp=None):
         # Caller has validated the external patch once.
         with self._write() as db:
+            if expected_naming_stamp is not None:
+                current = self._preferences_snapshot(db, scope, self._preference_row(db, "machine"))
+                if (current["namingStamp"] != expected_naming_stamp
+                        and current["settings"]["downloadNaming"] != changes["downloadNaming"]):
+                    raise NamingConflictError(current)
             self._save_preferences(db, scope, changes)
             return self._preferences_snapshot(db, scope, self._preference_row(db, "machine"))
 

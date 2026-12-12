@@ -1,10 +1,10 @@
 "use strict";
 
-globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,signedIn,generation,changed,openArtwork,openArtist,choose,selected,canChoose,installImages,attachUgoira,report,autoPrepare,browse,viewed=()=>{},backgroundAllowed=()=>true}) {
+globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,signedIn,generation,changed,openArtwork,openArtist,choose,selected,canChoose,installImages,attachUgoira,report,autoPrepare,browse,viewed=()=>{},beginFeedVisit=()=>null,backgroundAllowed=()=>true}) {
   const grid=root.querySelector('[data-discovery-grid]'),message=root.querySelector('[data-discovery-message]'),retryButton=root.querySelector('[data-discovery-retry]');
   const next=root.querySelector('[data-discovery-next]'),previous=root.querySelector('[data-discovery-prev]');
   const update=root.querySelector('[data-discovery-update]');
-  const cache=new Map(),positions=new Map(),staged=new Map(),nextReads=new Map();
+  const cache=new Map(),positions=new Map(),staged=new Map();
   const latest=new Map(),sourceVersions=new Map(),attempts=new Map(),followingDirty=new Set();
   const popularViews=new Map(),startedSources=new Set(),pausedSources=new Set(),refreshRequired=new Map(),backgroundBatches=new Map();
   const recommendationSizes=new Map();
@@ -15,9 +15,16 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
   const reads=createPageReads(request);
   let restoreTop=null,sorting=false,sortProgress="";
   let settingsRetry=null,updateController=null,retryLoad=null;
-  let viewedData=null,followingVersion=0;
+  let viewedData=null,followingVersion=0,finishFeedVisit=null;
   function markViewed(){
-    if(!active || document.hidden || pending || !signedIn() || sessionGeneration!==generation() || state.kind!=='following' || !data?.items.length || viewedData===data)return;
+    if(!active || document.hidden || pending || state.waiting || error || !signedIn() ||
+      sessionGeneration!==generation() || state.kind!=='following' || !data)return;
+    if(finishFeedVisit){
+      const finish=finishFeedVisit;
+      finishFeedVisit=null;
+      void finish().catch(problem=>report(`新作查看状态未保存：${problem.message}`));
+    }
+    if(!data.items.length || viewedData===data)return;
     const shown=data;viewedData=shown;
     void Promise.resolve(viewed(shown.items)).catch(problem=>{
       if(viewedData===shown)viewedData=null;
@@ -37,7 +44,7 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
   const rankingWindow=milliseconds=>Math.floor((milliseconds-3*3600000)/86400000);
   const publicationOrder=result=>result.publicationOrder ?? result.created*1000;
   const interaction=createGalleryInteraction({grid,scrollSurface:root,allowed:()=>active && !pending && allowed(),report,
-    openArtwork:index=>{const item=data?.items[index];if(item)openArtwork(item,{context:{kind:'pid',value:item.id},resultPage:state.page});},openArtist:item=>openArtist(item.userId)});
+    openArtwork:index=>{const item=rendered?.items[index];if(item)openArtwork(item,{context:{kind:'pid',value:item.id},resultPage:state.page});},openArtist:item=>openArtist(item.userId)});
   const query=(s,extra={})=>'/api/discovery?'+new URLSearchParams({kind:s.kind,scope:s.scope,mode:s.mode,rank:s.rank,offset:s.offset,batch:s.batch,...extra});
   async function readPage(target,extra={}, {signal,accept=result=>result}={}){
     let destination=target,parameters=extra;
@@ -89,6 +96,8 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
     }
     if(data!==previous)return false;
     data=next;
+    // A different visit can still be displaying this exact cached page.
+    if(active)render();
     return true;
   }
   function savePage(target,result) {
@@ -159,7 +168,12 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
       grid.innerHTML=data?.items.length?renderArtworkCards(data.items,{escape:esc,selected}):
         data?'<p class="account-empty">没有符合条件的作品</p>':'';
       previews.mount(grid,pageKey(state));installImages(grid);attachUgoira(grid);interaction.mount(data?.items || []);
-      grid.querySelectorAll('[data-select]').forEach(box=>box.onchange=()=>{const item=data.items[Number(box.dataset.select)];if(!choose(item,box.checked,{context:{kind:'pid',value:item.id},resultPage:state.page}))box.checked=selected(item.id);});
+      grid.querySelectorAll('[data-select]').forEach(box=>{
+        const item=rendered.items[Number(box.dataset.select)];
+        box.onchange=()=>{
+          if(!choose(item,box.checked,{context:{kind:'pid',value:item.id},resultPage:state.page}))box.checked=selected(item.id);
+        };
+      });
     }
     syncSelection();
     const sortIncomplete=state.order==='popular' && data?.popularityIndex!==state.popularityIndex;
@@ -169,9 +183,15 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
     },pending?null:restoreTop);
     if(!pending){restoreTop=null;markViewed();changed();}
   }
-  function syncSelection(){grid.querySelectorAll('[data-select]').forEach(box=>{box.checked=selected(data.items[Number(box.dataset.select)].id);box.disabled=!canChoose();});}
+  function syncSelection(){
+    grid.querySelectorAll('[data-select]').forEach(box=>{
+      box.checked=selected(rendered.items[Number(box.dataset.select)].id);
+      box.disabled=!canChoose();
+    });
+  }
   async function load({refresh=false,checkpoint='',restoreExpired=false,pageTarget=null,recoverSource=false}={}){
     const destination=pageTarget || structuredClone(state);
+    reads.cancelPrefetch(refresh?null:pageKey(destination));
     if(destination.order==='popular' && !refresh){
       const local=cache.get(pageKey(destination));
       if(local?.popularityIndex===destination.popularityIndex){
@@ -230,21 +250,22 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
   }
   function prepareNext(){
     if(state.waiting || state.order==='popular' || !active || document.hidden || !autoPrepare() || !data || data.nextOffset==null)return;
-    const target={...state,offset:data.nextOffset},key=pageKey(target),signal=background.signal,auth=generation();
-    if(cache.has(key) || nextReads.has(key))return;
-    const reading=readPage(target,{background:'1'},{signal,async accept(result){
-      if(auth!==generation() || nextReads.get(key)!==reading)return;
-      savePage(target,result);await previews.prepare(key,result.items,signal,{warm:'account'});
+    const target={...state,offset:data.nextOffset},key=pageKey(target),auth=generation();
+    if(cache.has(key))return;
+    reads.prefetch(key,signal=>readPage(target,{background:'1'},{signal,accept(result){
+      if(auth!==generation())return;
+      savePage(target,result);
+      if(!document.hidden)return previews.prepare(key,result.items,signal,{warm:'account'});
     }}).catch(problem=>{
-      if(!signal.aborted && auth===generation() && nextReads.get(key)===reading)
-        console.warn('Discovery next page prefetch failed',problem);
-    }).finally(()=>{if(nextReads.get(key)===reading)nextReads.delete(key);});
-    nextReads.set(key,reading);
+      if(!signal.aborted && auth===generation())console.warn('Discovery next page prefetch failed',problem);
+    }));
   }
   async function open(options={},loadOnReady=false){
     if(sessionGeneration!==generation()){clear();sessionGeneration=generation();}
     const {kind,scope,mode,rank}=options.restore || {...state,...options};
     const target={kind,scope:kind==='following'?scope:'all',mode:kind==='ranking'?'safe':mode,rank:kind==='ranking'?rank:'day'};
+    finishFeedVisit=kind==='following'?beginFeedVisit(target.scope):null;
+    if(sourceKey(target)!==sourceKey(state))reads.cancelPrefetch();
     settingsRetry=null;retryLoad=null;
     remember();controller?.abort();const visit=++revision;pending=true;sorting=false;active=true;
     try {
@@ -274,6 +295,7 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
     void prepare({network:true});
   }
   function cancelLoad(){
+    reads.cancelPrefetch();
     controller?.abort();revision++;pending=false;sorting=false;retryLoad=null;
     if(updateController && updateController===controller){
       error='加载已中断，可再次应用更新';render();return;
@@ -323,8 +345,8 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
     finally{if(version===revision && !signal.aborted){pending=false;render();}}
   }
   function stopBackground(){
-    const stopping=[preparing,warming];
-    background.abort();background=new AbortController();preparing=warming=null;nextReads.clear();networkQueued=false;
+    const stopping=[preparing,warming,reads.cancelPrefetch()];
+    background.abort();background=new AbortController();preparing=warming=null;networkQueued=false;
     return Promise.allSettled(stopping);
   }
   function applyPrepared(target,result) {
@@ -346,7 +368,12 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
     if(active && sourceKey(state)===key)update.hidden=!staged.has(key);
   }
   async function reconcileFollowing(){
-    const signal=background.signal,auth=generation(),viewRevision=revision;let reload=false;
+    const signal=background.signal,auth=generation();
+    let reloadRevision=null;
+    function retire(key,page){
+      cache.delete(key);
+      if(replacePageReferences(page,null) && ownsIdleView())reloadRevision=revision;
+    }
     for(const [key,page] of [...cache]){
       if(page.kind!=='following')continue;
       const [descriptor]=JSON.parse(key);
@@ -358,23 +385,22 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
         if(signal.aborted || auth!==generation())return;
         if(sourceVersion(descriptor)!==version || cache.get(key)!==page)continue;
         if(result.cached===false){
-          cache.delete(key);
-          if(replacePageReferences(page,null) && ownsIdleView(viewRevision)){reload=true;render();}
+          retire(key,page);
           continue;
         }
         const same=page.items.map(item=>item.id).join(',')===result.items.map(item=>item.id).join(',');
         if(same)continue;
         savePage(target,result);
-        if(replacePageReferences(page,result) && ownsIdleView(viewRevision))render();
+        replacePageReferences(page,result);
       }catch(problem){
         if(signal.aborted || auth!==generation())return;
         console.warn('Unable to reconcile cached following works',problem);
         if(sourceVersion(descriptor)===version && cache.get(key)===page){
-          cache.delete(key);reload=replacePageReferences(page,null) || reload;
+          retire(key,page);
         }
       }
     }
-    if(reload && ownsIdleView(viewRevision) && state.kind==='following')await load({refresh:true});
+    if(!data && ownsIdleView(reloadRevision) && state.kind==='following')await load({refresh:true});
   }
   async function prepare({network=false,page=null,completed=null}={}){
     if(!signedIn())return;
@@ -453,9 +479,10 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
       const updated={...page,items:filtered};cache.set(key,updated);
       replacePageReferences(page,updated);
     }
-    if(state.kind==='following' && ownsIdleView()){render();void load({refresh:true});}
+    if(state.kind==='following' && ownsIdleView())void load({refresh:true});
   }
   async function loadPopularity(page,{restoreExpired=false,pagination=false,candidate=null,recoverSource=false}={}){
+    reads.cancelPrefetch();
     controller?.abort();const operation=controller=new AbortController();
     const signal=operation.signal,version=++revision,auth=generation(),destination=structuredClone(candidate?.state || state);
     if(candidate)updateController=operation;
@@ -541,6 +568,7 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
   }
   async function changeSort(order){
     if(!allowed() || state.kind==='following')return;
+    reads.cancelPrefetch();
     if(pending || sorting)cancelLoad();
     state.choice=order;browse.choose(state.kind,order);
     if(manual()){state.waiting=true;error='';retryLoad=null;render();return;}
@@ -568,7 +596,8 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
     if(cleared)clear(false);
     else{
       const source=sourceKey(destination);
-      for(const pages of [cache,nextReads])for(const key of pages.keys())if(JSON.parse(key)[0]===source)pages.delete(key);
+      reads.cancelPrefetch();
+      for(const key of cache.keys())if(JSON.parse(key)[0]===source)cache.delete(key);
       for(const pages of [latest,positions,staged,popularViews])pages.delete(source);
       sourceVersions.set(source,sourceVersion(source)+1);
     }
@@ -583,6 +612,7 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
     render();
   }
   function clear(redraw=true){
+    finishFeedVisit=null;
     controller?.abort();revision++;settingsRetry=null;retryLoad=null;void stopBackground();reads.clear();interaction.clear();previews.clear();cache.clear();positions.clear();staged.clear();latest.clear();attempts.clear();sourceVersions.clear();followingDirty.clear();
     popularViews.clear();recommendationSizes.clear();startedSources.clear();pausedSources.clear();refreshRequired.clear();backgroundBatches.clear();viewedData=null;sorting=false;state=initial();data=null;rendered=undefined;pending=false;error='';restoreTop=0;grid.replaceChildren();if(active && redraw)render();
   }
@@ -608,7 +638,9 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
   return {open,prepare,stopBackground,clear,configure,followingChanged,refresh,syncSelection,
     snapshot:()=>structuredClone({...state,waiting:state.waiting || pending || sorting}),
     suspend(){
+      finishFeedVisit=null;
       if(pending || (sorting && updateController!==controller))state.waiting=true;
+      reads.cancelPrefetch();
       remember();active=false;controller?.abort();revision++;pending=false;sorting=false;interaction.reset({immediate:true});
     }};
 };

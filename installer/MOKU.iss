@@ -89,14 +89,14 @@ begin
   end;
 end;
 
-function AcquireMaintenance: Boolean;
+function AcquireMaintenance(TimeoutMs: LongWord): Boolean;
 var
   Status: LongWord;
 begin
   MaintenanceHandle := CreateMaintenanceMutex(0, False, 'Local\MOKU.MaintenanceGate.v1');
   Result := MaintenanceHandle <> 0;
   if not Result then exit;
-  Status := WaitMaintenance(MaintenanceHandle, 0);
+  Status := WaitMaintenance(MaintenanceHandle, TimeoutMs);
   if (Status <> 0) and (Status <> $80) then
   begin
     CloseMaintenanceHandle(MaintenanceHandle);
@@ -116,7 +116,7 @@ var
   Confirm: TNewButton;
   Cancel: TNewButton;
 begin
-  Result := AcquireMaintenance;
+  Result := AcquireMaintenance(0);
   if not Result then
   begin
     SuppressibleMsgBox('请关闭所有 MOKU 窗口或等待当前安装操作完成后重试。', mbError, MB_OK, IDOK);
@@ -191,21 +191,23 @@ var
   InstalledPacked: Int64;
   SetupPacked: Int64;
 begin
-  Result := True;
+  // The uninstaller launcher can return before its worker finishes cleanup.
+  // Read the installed version only after that worker has released the gate.
+  Result := AcquireMaintenance(4000);
+  if not Result then
+  begin
+    SuppressibleMsgBox('请关闭所有 MOKU 窗口或等待当前安装操作完成后重试。', mbError, MB_OK, IDOK);
+    exit;
+  end;
   if RegQueryStringValue(HKCU, UninstallKey,
     'DisplayVersion', InstalledVersion) then
     if StrToVersion(InstalledVersion, InstalledPacked) and StrToVersion('{#AppVersion}', SetupPacked) and
       (ComparePackedVersion(InstalledPacked, SetupPacked) > 0) then
     begin
+      ReleaseMaintenance;
       SuppressibleMsgBox('已安装较新版本的 MOKU。', mbError, MB_OK, IDOK);
       Result := False;
     end;
-  if Result then
-  begin
-    Result := AcquireMaintenance;
-    if not Result then
-      SuppressibleMsgBox('请关闭所有 MOKU 窗口或等待当前安装操作完成后重试。', mbError, MB_OK, IDOK);
-  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

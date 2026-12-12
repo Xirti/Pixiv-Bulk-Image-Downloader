@@ -708,39 +708,52 @@ def _publish_owned_staged_file(
             candidates = [(member, final.with_name(stem + suffix)) for member, suffix in members]
             if claimed and any(path in claimed for _, path in candidates):
                 continue
-            existing: dict[Path, tuple[int, PublishedFileSnapshot]] = {}
+            handles: dict[Path, int] = {}
             try:
-                if not collision or ownership.frames is not None:
-                    conflict = False
-                    for member, path in candidates:
-                        try:
-                            handle = _open_windows_handle(
-                                path,
-                                share_mode=0,
-                                access=FILE_READ_DATA | FILE_READ_ATTRIBUTES,
-                                flags=FILE_FLAG_OPEN_REPARSE_POINT,
-                            )
-                        except FileNotFoundError:
-                            continue
-                        except OSError as error:
-                            if ownership.frames is None or getattr(error, "winerror", None) != ERROR_SHARING_VIOLATION:
-                                raise
-                            conflict = True
-                            break
-                        try:
-                            if collision:
-                                conflict = True
-                                break
-                            current = _snapshot_windows_file_handle(handle)
-                            if not _same_file_content(current, member.staged_snapshot):
-                                conflict = True
-                                break
-                            existing[path] = (handle, current)
-                        finally:
-                            if path not in existing:
-                                _close_windows_handle(handle)
-                    if conflict:
+                conflict = False
+                for member, path in candidates:
+                    try:
+                        handle = _open_windows_handle(
+                            path,
+                            share_mode=0,
+                            access=FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                            flags=FILE_FLAG_OPEN_REPARSE_POINT,
+                        )
+                    except FileNotFoundError:
                         continue
+                    except OSError as error:
+                        if getattr(error, "winerror", None) != ERROR_SHARING_VIOLATION:
+                            raise
+                        if not collision and ownership.frames is None:
+                            raise
+                        conflict = True
+                        break
+                    handles[path] = handle
+                    info = _raw_handle_information(handle)
+                    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
+                        raise PixivPolicyError("发布目标不是普通文件")
+                    size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+                    if size != member.staged_snapshot.size:
+                        conflict = True
+                        break
+                # An orphan at a numbered stem may belong to another work.
+                # Only the original name can repair a missing companion.
+                if conflict or (collision and handles and len(handles) != len(candidates)):
+                    continue
+
+                # Keep acquisition order, but compare the small manifest before
+                # hashing a potentially large archive under the publication lock.
+                existing: dict[Path, PublishedFileSnapshot] = {}
+                for member, path in reversed(candidates):
+                    if path not in handles:
+                        continue
+                    current = _snapshot_windows_file_handle(handles[path])
+                    if not _same_file_content(current, member.staged_snapshot):
+                        conflict = True
+                        break
+                    existing[path] = current
+                if conflict:
+                    continue
                 for member, path in candidates:
                     if path in existing:
                         continue
@@ -761,10 +774,11 @@ def _publish_owned_staged_file(
                     for member, path in candidates:
                         if path in existing:
                             member.final = path
-                            member.handle, member.snapshot = existing.pop(path)
+                            member.handle = handles.pop(path)
+                            member.snapshot = existing[path]
                     return
             finally:
-                for handle, _ in existing.values():
+                for handle in handles.values():
                     _close_windows_handle(handle)
         raise PublishedOwnershipError("同名下载文件过多，无法分配安全文件名")
     finally:

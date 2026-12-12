@@ -3,7 +3,7 @@
   const root = document.documentElement;
   const system = matchMedia('(prefers-color-scheme: dark)');
   let mode = root.dataset.themeMode || 'system';
-  let save, button, state;
+  let save, report, button, state, pending;
 
   function apply() {
     const dark = mode === 'dark' || (mode === 'system' && system.matches);
@@ -27,8 +27,12 @@
       if (!save || button.disabled) return;
       button.disabled = true;
       try {
-        await save(root.dataset.theme === 'dark' ? 'light' : 'dark');
+        pending = save(root.dataset.theme === 'dark' ? 'light' : 'dark');
+        await pending;
+      } catch (error) {
+        report(error);
       } finally {
+        pending = null;
         button.disabled = false;
       }
     };
@@ -43,7 +47,8 @@
         apply();
       }
     },
-    bindSave(handler) { save = handler; },
+    bindSave(handler, onError = console.error) { save = handler; report = onError; },
+    waitForSave() { return pending; },
   };
   apply();
   system.addEventListener('change', apply);

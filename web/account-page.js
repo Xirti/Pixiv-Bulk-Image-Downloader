@@ -16,7 +16,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
   const labels={home:"资料",following:"关注",followers:"粉丝",bookmarks:"收藏",settings:"设置"};
   let renderedHeader,renderedOwn,renderedPeople,renderedGrid,ownKey="",peopleKey="",gridKey="";
   let backgroundRevision=0,backgroundController=new AbortController(),backgroundQueue=Promise.resolve();
-  const reads=createPageReads(request),nextReads=new Map(),bioReads=new Map();
+  const reads=createPageReads(request),bioReads=new Map();
   let updatePreferences={detect:true,dots:true},updates={public:{},private:{}},checkingUpdates=null;
   let updateController=new AbortController();
   const acknowledged=new Map();
@@ -49,13 +49,14 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
     while(cache.size>128){const old=[...cache.keys()].find(identity=>identity!==current);cache.delete(old);}
     return retired;
   }
+  function discardPages(matches){
+    for(const key of cache.keys())if(matches(JSON.parse(key)))cache.delete(key);
+    if(reads.prefetchKey && matches(JSON.parse(reads.prefetchKey)))reads.cancelPrefetch();
+  }
   function restartRelationPages({view,scope,tag=""}){
     relationVersion++;
     relationRevisions.delete(JSON.stringify([view,scope,tag]));
-    for(const pages of [cache,nextReads])for(const key of pages.keys()){
-      const [type,privacy,category]=JSON.parse(key);
-      if(type===view && privacy===scope && category===tag)pages.delete(key);
-    }
+    discardPages(([type,privacy,category])=>type===view && privacy===scope && category===tag);
     const saved=positions.get(view);
     if(saved?.scope===scope && saved.tag===tag)positions.delete(view);
     return state.view===view && state.scope===scope && state.tag===tag && state.offset>0;
@@ -82,26 +83,31 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
   const pendingImages=new Map();
   let warming=null;
   function queueImages(key,decode,signal){
-    pendingImages.set(key,decode);
-    if(warming)return;
+    if(signal.aborted || document.hidden)return;
+    pendingImages.set(key,{decode,signal});
+    if(warming)return warming;
+    const owner=backgroundController.signal;
     warming=(async()=>{
       try{
-        while(!signal.aborted && pendingImages.size){
-          const [key,prepare]=pendingImages.entries().next().value;
+        while(!owner.aborted && pendingImages.size){
+          const [key,job]=pendingImages.entries().next().value;
           pendingImages.delete(key);
-          try{await waitForMediaDecode(prepare,signal);}
-          catch(problem){if(!signal.aborted)console.warn("Account thumbnail prefetch failed",problem);}
+          if(job.signal.aborted || document.hidden)continue;
+          try{await waitForMediaDecode(job.decode,job.signal);}
+          catch(problem){if(!job.signal.aborted)console.warn("Account thumbnail prefetch failed",problem);}
         }
-      }finally{if(!signal.aborted)warming=null;}
+      }finally{if(!owner.aborted)warming=null;}
     })();
+    return warming;
   }
   function stopBackground(){
     const pendingUpdates=checkingUpdates?.task;
     stopUpdates();
-    backgroundRevision++;backgroundController.abort();backgroundController=new AbortController();nextReads.clear();
+    const next=reads.cancelPrefetch();
+    backgroundRevision++;backgroundController.abort();backgroundController=new AbortController();
     // Callers are stopping work; its original caller owns any reported failure.
     const images=warming;warming=null;pendingImages.clear();
-    return Promise.allSettled([backgroundQueue,pendingUpdates,images]);
+    return Promise.allSettled([backgroundQueue,pendingUpdates,images,next]);
   }
   function prepare({network=false,refresh=false,page=null,completed=null}={}){
     const version=backgroundRevision,signal=backgroundController.signal,contentMode=mode();
@@ -128,12 +134,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
         const view=page.kind==="bookmark"?"bookmarks":"following";
         completedScans.set(view,completed);
         const obsolete=(scope,tag,offset)=>obsoletePage(completed,scope,tag,offset);
-        for(const pages of [cache,nextReads]){
-          for(const key of pages.keys()){
-            const [type,scope,tag,offset]=JSON.parse(key);
-            if(type===view && obsolete(scope,tag,offset))pages.delete(key);
-          }
-        }
+        discardPages(([type,scope,tag,offset])=>type===view && obsolete(scope,tag,offset));
         const saved=positions.get(view);
         if(saved && obsolete(saved.scope,saved.tag,saved.offset))positions.delete(view);
         if(state.view===view && obsolete(state.scope,state.tag,state.offset))retired={revision,data};
@@ -223,25 +224,27 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
   }
   function prepareNext(){
     if(!active || !autoPrepare() || !data || data.nextOffset==null || !["following","followers","bookmarks"].includes(state.view))return;
-    const target={...state,offset:data.nextOffset},contentMode=mode(),signal=backgroundController.signal,version=backgroundRevision;
+    const target={...state,offset:data.nextOffset},contentMode=mode();
     const key=JSON.stringify([target.view,target.scope,target.tag,target.offset,contentMode]);
-    if(cache.has(key) || nextReads.has(key))return;
-    const reading=read(target.view,{scope:target.scope,offset:String(target.offset),tag:target.tag,mode:contentMode,background:"1"},{signal,async accept(value){
-      if(version!==backgroundRevision || signal.aborted || contentMode!==mode() || nextReads.get(key)!==reading || cache.has(key))return;
+    if(cache.has(key))return;
+    const params={scope:target.scope,offset:String(target.offset),tag:target.tag,mode:contentMode,background:"1"};
+    reads.prefetch(key,signal=>read(target.view,params,{signal,accept(value){
+      if(contentMode!==mode() || cache.has(key))return;
       cachePage(key,value);
-      if(value.items)queueImages("account-works",media=>worksCache.prepare("account-works",value.items,media,{warm:"account"}),signal);
-      if(value.people)queueImages("account-people",media=>avatars.prepare("account-people",value.people.map(person=>({id:`avatar:${person.id}`,thumb:person.avatar,title:person.name})),media,{warm:"account"}),signal);
+      if(value.items)return queueImages("next-works",media=>worksCache.prepare("account-works",value.items,media,{warm:"account"}),signal);
+      if(value.people)return queueImages("next-people",media=>avatars.prepare("account-people",value.people.map(person=>({id:`avatar:${person.id}`,thumb:person.avatar,title:person.name})),media,{warm:"account"}),signal);
     }}).catch(problem=>{
-      if(!signal.aborted && version===backgroundRevision && nextReads.get(key)===reading && !isRetiredPage(problem))
-        console.warn("Account next-page prefetch failed",problem);
-    }).finally(()=>{if(nextReads.get(key)===reading)nextReads.delete(key);});
-    nextReads.set(key,reading);
+      if(!signal.aborted && !isRetiredPage(problem))console.warn("Account next-page prefetch failed",problem);
+    }));
   }
   const artworkContext=item=>({context:{kind:"pid",value:item.id},resultPage:state.page});
+  function unreadFeed(row){
+    return row.isNew && row.latestObserved>(row.feedSeen || '');
+  }
   function syncPeopleStatus(){
     const enabled=updatePreferences.detect && updatePreferences.dots;
     const dot=tools.querySelector('[data-account-updates] .update-dot');
-    if(dot)dot.hidden=!enabled || !Object.values(updates[state.scope]).some(row=>row.isNew);
+    if(dot)dot.hidden=!enabled || !Object.values(updates[state.scope]).some(unreadFeed);
     peopleRoot.querySelectorAll('[data-person]').forEach(card=>{
       const person=data?.people?.[Number(card.dataset.person)];if(!person)return;
       const observed=updates[state.scope][person.id];
@@ -283,8 +286,10 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
             combined ||= Boolean(value.combined);
             if(usesCursor){if(value.hasMore)pendingUpdateScopes.add(scope);else pendingUpdateScopes.delete(scope);}
             for(const [id,marker] of Object.entries(value.authors)){
-              if(updates[scope][id]?.latestObserved>marker.latestObserved)continue;
-              updates[scope][id]={...marker,isNew:marker.isNew && marker.latestObserved>(acknowledged.get(id) || '')};
+              const previous=updates[scope][id];
+              if(previous?.latestObserved>marker.latestObserved)continue;
+              const feedSeen=previous?.feedSeen>(marker.feedSeen || '')?previous.feedSeen:marker.feedSeen;
+              updates[scope][id]={...marker,feedSeen,isNew:marker.isNew && marker.latestObserved>(acknowledged.get(id) || '')};
             }
             for(const id of Object.keys(updates[scope]))if(!value.authors[id])delete updates[scope][id];
             syncPeopleStatus();
@@ -304,16 +309,43 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
     })().finally(()=>{if(checkingUpdates?.task===task)checkingUpdates=null;});
     checkingUpdates={task,network,continuing};return task;
   }
-  async function acknowledge(authors,proofs){
+  // Freeze the visible notice at entry. A later scan can still light the dot while the feed loads.
+  function beginFeedVisit(scope){
+    if(!updatePreferences.detect || !signedIn())return null;
+    const version=backgroundRevision,auth=generation();
+    const scopes=scope==='all'?['public','private']:[scope];
+    const receipts=scopes.map(name=>{
+      const authors={};
+      for(const [id,row] of Object.entries(updates[name])){
+        if(unreadFeed(row))authors[id]=row.latestObserved;
+      }
+      return {name,authors};
+    });
+    return async ()=>{
+      if(version!==backgroundRevision || auth!==generation() || !updatePreferences.detect)return;
+      await Promise.all(receipts.map(({name,authors})=>acknowledge(authors,null,name)));
+    };
+  }
+  async function acknowledge(authors,proofs,feedScope=null){
     const version=backgroundRevision,auth=generation();
     const entries=Object.entries(authors);
     for(let offset=0;offset<entries.length;offset+=250){
       const part=Object.fromEntries(entries.slice(offset,offset+250));
       if(version!==backgroundRevision || auth!==generation())return;
-      const saved=await request('/api/account/seen',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({authors:part,proofs:Object.fromEntries(Object.keys(part).map(id=>[id,proofs[id]])),authorizationGeneration:auth})});
+      const receipt=feedScope?{feedScope}:{proofs:Object.fromEntries(Object.keys(part).map(id=>[id,proofs[id]]))};
+      const saved=await request('/api/account/seen',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({authors:part,...receipt,authorizationGeneration:auth})});
       if(version!==backgroundRevision || auth!==generation())return;
       const accepted=new Map(Object.entries(saved.accepted || {}));
       if(!accepted.size)continue;
+      if(feedScope){
+        for(const [id,stamp] of accepted){
+          const row=updates[feedScope][id];
+          if(row && stamp>(row.feedSeen || ''))row.feedSeen=stamp;
+        }
+        syncPeopleStatus();
+        continue;
+      }
       for(const [id,stamp] of accepted){
         if(stamp>(acknowledged.get(id) || ''))acknowledged.set(id,stamp);
         for(const scope of ['public','private'])if(updates[scope][id]?.latestObserved<=stamp)updates[scope][id].isNew=false;
@@ -479,6 +511,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
 
   async function load(refresh=false,refreshPage=refresh,previousPage=null){
     controller?.abort();controller=new AbortController();const signal=controller.signal,version=++revision,key=pageKey();
+    reads.cancelPrefetch(refreshPage?null:key);
     const scan=completedScans.get(state.view);
     const pageRetired=()=>retiredByScan(scan,completedScans.get(state.view),state);
     error="";retryList=null;data=cache.get(key) || null;
@@ -525,11 +558,13 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
         if(version!==revision)return;
       }
       if(state.view==="bookmarks" && (!tags || refresh)){
-        if(!await loadBookmarkTags(refresh,signal,version))return;
+        await loadBookmarkTags(refresh,signal,version);
       }
       if(version!==revision)return;
       if(pageRetired())return returnToFirstPage();
-      if(profile.authorization?.error)error=profile.authorization.error;
+      // Even a failed tag read can outlive a synchronized bookmark page.
+      if(state.view==="bookmarks" && cache.has(key))data=cache.get(key);
+      if(!error && profile.authorization?.error)error=profile.authorization.error;
     }catch(problem){
       if(version!==revision || signal.aborted)return;
       if(problem.errorKind==="page_changed"){
@@ -537,10 +572,8 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
         return returnToFirstPage();
       }
       if(state.offset>0 && problem.errorKind==="page_rebased"){
-        for(const pages of [cache,nextReads])for(const key of pages.keys()){
-          const [view,scope,tag,,contentMode]=JSON.parse(key);
-          if(view===state.view && scope===state.scope && tag===state.tag && contentMode===mode())pages.delete(key);
-        }
+        discardPages(([view,scope,tag,,contentMode])=>
+          view===state.view && scope===state.scope && tag===state.tag && contentMode===mode());
         return returnToFirstPage(true);
       }
       if(state.offset>0 && problem.errorKind==="page_retired")return returnToFirstPage();
@@ -608,7 +641,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
   root.querySelector("[data-account-own-all]").onclick=()=>{if(allowed() && profile?.uid)openArtist(profile.uid);};
   return {open:async snapshot=>{remember();active=true;if(snapshot)state={...empty(),...structuredClone(snapshot)};restoreTop=state.scroll;await load();},
     snapshot:()=>{remember();return structuredClone(state);},refresh:()=>{remember();return Promise.all([load(true),state.view==="home"?statistics?.refresh():null]);},syncSelection,
-    cachedTags:()=>tags,prepare,stopBackground,checkUpdates,seenWorks,
+    cachedTags:()=>tags,prepare,stopBackground,checkUpdates,seenWorks,beginFeedVisit,
     configure(value,loaded){
       if(!loaded)return;
       if(updatePreferences.detect && !value.autoFollowing)stopUpdates();
@@ -622,7 +655,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
       if(kind==='follow')for(const scope of ['public','private'])if(!value.active || value.privacy && value.privacy!==scope)delete updates[scope][id];
       const view=kind==="bookmark"?"bookmarks":"following",field=kind==="bookmark"?"items":"people";
       const web=profile?.method==="web";
-      if(web)for(const key of nextReads.keys())if(JSON.parse(key)[0]===view)nextReads.delete(key);
+      if(web && reads.prefetchKey && JSON.parse(reads.prefetchKey)[0]===view)reads.cancelPrefetch();
       let existing;
       for(const page of cache.values()){
         existing=page[field]?.find(row=>row.id===id);
@@ -710,7 +743,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
       if(rereadTags)reread("tags",result=>{if(!tags)tags=result;});
     },
     invalidateConnection:()=>{profile=null;},
-    suspend:()=>{remember();active=false;statistics?.setVisible(false);controller?.abort();controller=null;revision++;pending=false;interaction.reset({immediate:true});ownInteraction.reset({immediate:true});},
+    suspend:()=>{remember();active=false;statistics?.setVisible(false);reads.cancelPrefetch();controller?.abort();controller=null;revision++;pending=false;interaction.reset({immediate:true});ownInteraction.reset({immediate:true});},
     clear,clearCache:()=>clear(true),clearContent:()=>clear(true,true),
     label:()=>"我的账号"};
 };

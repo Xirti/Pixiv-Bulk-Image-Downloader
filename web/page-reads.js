@@ -3,6 +3,25 @@
 // One GET per content query. Each reader owns only its subscription, not its peers.
 globalThis.createPageReads=function(request){
   const pending=new Map();
+  // A view can speculate about one next page. Cancelling that subscription
+  // leaves foreground and account synchronization readers on the same GET.
+  let next=null;
+  function cancelPrefetch(keep=null){
+    if(!next || next.key===keep)return;
+    const previous=next;
+    next=null;
+    previous.controller.abort();
+    return previous.task;
+  }
+  function prefetch(key,run){
+    if(next?.key===key)return;
+    cancelPrefetch();
+    const entry={key,controller:new AbortController()};
+    next=entry;
+    entry.task=run(entry.controller.signal).finally(()=>{
+      if(next===entry)next=null;
+    });
+  }
   function promote(entry){
     if(!entry.background || entry.promotion || !entry.promote || entry.controller.signal.aborted)return;
     entry.promotion=Promise.resolve().then(entry.promote).then(()=>{
@@ -29,7 +48,10 @@ globalThis.createPageReads=function(request){
           onPromote:callback=>{entry.promote=callback;},
         });
       });
-      const finished=()=>{if(pending.get(key)===entry)pending.delete(key);};
+      const finished=()=>{
+        entry.promote=null;
+        if(pending.get(key)===entry)pending.delete(key);
+      };
       entry.promise.then(finished,finished);
     }else if(!background && entry.background){
       if(!entry.started){
@@ -56,8 +78,9 @@ globalThis.createPageReads=function(request){
     });
   }
   function clear(){
+    cancelPrefetch();
     for(const entry of [...pending.values()])for(const cancel of [...entry.readers])cancel();
     pending.clear();
   }
-  return {read,clear};
+  return {read,clear,prefetch,cancelPrefetch,get prefetchKey(){return next?.key;}};
 };

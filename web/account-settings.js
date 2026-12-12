@@ -120,12 +120,22 @@ globalThis.createPixivDisplaySettings = function ({root,request,session,reconcil
 globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,clearCache}) {
   const fields=[...root.querySelectorAll("[data-setting]")],dirty=new Map();
   const namingField=fields.find(field=>field.dataset.setting==="downloadNaming");
-  const naming=namingField && downloadNaming.editor(namingField,()=>edited(namingField));
+  let namingStamp, displayedNamingStamp;
+  const naming=namingField && downloadNaming.editor(namingField,()=>edited(namingField),()=>{
+    if(!dirty.has("downloadNaming"))showSavedNaming();
+  });
+  function showSavedNaming(){
+    naming.update(saved.downloadNaming);
+    displayedNamingStamp=namingStamp;
+  }
   const status=root.querySelector("[data-settings-status]"),sync=root.querySelector("[data-sync-status]");
   const button=root.querySelector("[data-settings-save]");
   const jump=root.querySelector("[data-settings-jump]");
   const syncButton=root.querySelector("[data-settings-sync]");
   const clearButton=root.querySelector("[data-settings-clear-cache]");
+  const browseButton=root.querySelector("[data-settings-browse]");
+  const saveRoot=root.querySelector('[data-setting="saveRoot"]');
+  let folderChoice=null;
   let saving=null,clearing=false,lastProgress={},saved=null,preferencesLoaded=false;
   let revision=0;
   const search=root.querySelector('[data-settings-search]'),heading=root.querySelector('[data-settings-heading]');
@@ -158,12 +168,17 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
   function syncDependencies(){
     const automatic=root.querySelector('[data-setting="autoLoadPages"]'),visible=root.querySelector('[data-setting="showLoadButton"]');
     visible.disabled=automatic.disabled || !automatic.checked;
+    browseButton.disabled=!preferencesLoaded || Boolean(saving || folderChoice);
   }
   const valueOf=field=>field===namingField?naming.value():field.type==="checkbox"?field.checked:field.value.trim();
   const sameValue=(field,a,b)=>field===namingField?JSON.stringify(a)===JSON.stringify(b):a===b;
   function edited(field){
     const key=field.dataset.setting,value=valueOf(field),submitted=saving?.get(key);
-    if(saved && sameValue(field,value,saved[key]) && (!submitted || sameValue(field,submitted.value,value)))dirty.delete(key);
+    if(saved && sameValue(field,value,saved[key]) && (!submitted || sameValue(field,submitted.value,value))){
+      dirty.delete(key);
+      if(field===namingField && !naming.editing)displayedNamingStamp=namingStamp;
+    }
+    else if(field===namingField)dirty.set(key,{value,stamp:displayedNamingStamp});
     else dirty.set(key,{value});
     status.textContent=dirty.size?"有未保存的设置":"";jump.hidden=dirty.size===0;
   }
@@ -192,21 +207,29 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
     }
   };
   fields.filter(field=>field!==namingField).forEach(field=>field.addEventListener("input",()=>{
+    if(field===saveRoot && folderChoice)folderChoice.edited=true;
     if(field.dataset.setting==='autoLoadPages' && !field.checked){
       const visible=root.querySelector('[data-setting="showLoadButton"]');visible.checked=true;edited(visible);
     }
     edited(field);syncDependencies();
   }));
-  root.querySelector("[data-settings-browse]").onclick=async()=>{
-    const field=root.querySelector('[data-setting="saveRoot"]');
-    const current=revision;
+  browseButton.onclick=async()=>{
+    if(folderChoice || !preferencesLoaded || saving)return;
+    const choice={edited:false};
+    folderChoice=choice;
+    browseButton.disabled=true;
     try{
-      const data=await browse(field.value);
-      if(current!==revision || data.cancelled)return;
-      field.value=data.selected;
-      edited(field);
+      const data=await browse(saveRoot.value);
+      if(folderChoice!==choice || choice.edited || data.cancelled)return;
+      saveRoot.value=data.selected;
+      edited(saveRoot);
     }catch(error){
-      if(current===revision)status.textContent=error.message;
+      if(folderChoice===choice && !choice.edited)status.textContent=error.message;
+    }finally{
+      if(folderChoice===choice){
+        folderChoice=null;
+        syncDependencies();
+      }
     }
   };
   async function saveChanges(){
@@ -219,9 +242,13 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
       status.textContent="同步间隔至少为 3 分钟，请输入整数。";root.querySelector('[data-setting="syncMinutes"]').focus();return false;
     }
     const current=revision;
+    // Protect unsent typing. Once submitted, a later picker result is a new
+    // draft, even if it selects the directory from before this save.
+    if(folderChoice && submitted.has("saveRoot"))folderChoice.edited=false;
     saving=submitted;button.disabled=true;jump.disabled=true;fields.forEach(field=>field.disabled=true);
+    syncDependencies();
     try{
-      const value=await save(changes);
+      const value=await save(changes,submitted.get("downloadNaming")?.stamp);
       if(current!==revision)return false;
       for(const [key,edit] of submitted)if(dirty.get(key)===edit)dirty.delete(key);
       saving=null;
@@ -231,6 +258,19 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
     }catch(error){
       if(current===revision){
         status.textContent=error.message;
+        if(error.errorKind==="naming_conflict"){
+          const reload=document.createElement("button");
+          reload.type="button";
+          reload.textContent="放弃本窗口的命名改动，载入最新预设";
+          reload.onclick=()=>{
+            dirty.delete("downloadNaming");
+            naming.reset();
+            showSavedNaming();
+            jump.hidden=dirty.size===0;
+            status.textContent=dirty.size?"有未保存的设置":"已载入最新命名预设";
+          };
+          status.append(reload);
+        }
         report(error.message);
       }
       return false;
@@ -245,7 +285,7 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
     }
   }
   button.onclick=saveChanges;
-  function update(value,progress=null,loaded=true){
+  function update(value,progress=null,loaded=true,stamp=namingStamp){
     preferencesLoaded=loaded;
     if(progress!==null)lastProgress=progress;
     progress=lastProgress;
@@ -254,12 +294,15 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
     clearButton.disabled=!loaded || clearing;
     fields.forEach(field=>field.disabled=!loaded || Boolean(saving));
     if(loaded){
+      namingStamp=stamp;
       saved={themeMode:globalThis.mokuTheme?.mode,...(naming && {downloadNaming:downloadNaming.defaults}),...value};
       for(const field of fields){
         const key=field.dataset.setting,next=saved[key];
+        // Until Apply, the draft belongs to the visible preset list and its original stamp.
+        if(field===namingField && naming.editing)continue;
         // Keep drafts through intermediate preference notifications while a save is pending.
         if(dirty.has(key)){if(!saving && sameValue(field,valueOf(field),next))dirty.delete(key);else continue;}
-        if(field===namingField)naming.update(next);
+        if(field===namingField)showSavedNaming();
         else if(field.type==="checkbox")field.checked=next;
         else if(field.value!==String(next))field.value=next;
       }
@@ -272,6 +315,7 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
   }
   return {
     update,
+    get choosingFolder(){return Boolean(folderChoice);},
     get dirty(){return dirty.size>0 || Boolean(saving) || Boolean(naming?.dirty);},
     saveForExit(){
       if(naming?.dirty && !naming.applyDraft())return false;
@@ -283,6 +327,7 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
       dirty.clear();
       naming?.reset();
       saving=null;
+      folderChoice=null;
       clearing=false;
       saved=null;
       lastProgress={};
@@ -292,6 +337,7 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
       button.disabled=true;
       jump.disabled=true;
       clearButton.disabled=true;
+      browseButton.disabled=true;
       fields.forEach(field=>field.disabled=true);
       syncDependencies();
     },
