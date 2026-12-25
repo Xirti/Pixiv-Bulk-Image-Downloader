@@ -1055,7 +1055,9 @@ function clearDetail(message = "选择一件作品查看详情") {
 
 function clearBrowsingCaches() {
   artistLoads.clear();
-  cancelGalleryPopularity();galleryIntent=null;galleryLinkedEntry=false;galleryDefaultViews.clear();galleryPopularViews.clear();galleryPopularityJobs.clear();
+  cancelGalleryPopularity();
+  galleryEntry.reset();
+  galleryViews.clear();
   searchPageCache.clear();
   galleryInteraction.clear();
   galleryPreviewCache.clear();
@@ -1273,7 +1275,7 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
     ? { kind: contextMatch[1].toLowerCase(), value: contextMatch[2].trim() }
     : { kind: "tags", value: cleanTag };
   let resultTag=cleanTag,resultContext=requestedContext;
-  galleryPreferenceKind=preferenceKind || requestedContext.kind;galleryDraftOrder=order;
+  galleryEntry.reading(order, preferenceKind || requestedContext.kind);
   if(order==="popular")requestedFilters.order="popular";
   const keepGrid = previousView.hadCommittedResults && cleanTag === activeTagQuery
     && JSON.stringify(requestedFilters) === JSON.stringify(activeSearchFilters);
@@ -1282,7 +1284,6 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
 
   searchPending = true;
   $("#searchFailure").replaceChildren();
-  galleryStopRequested=false;
   resultSelectionEnabled = false;
   searchButton.disabled = true;
   searchButton.textContent = "正在寻找…";
@@ -1323,7 +1324,7 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
       artistPage.showProfile(resultContext.value,refreshProfile,refreshProfile);
     }
     else artistPage.clear();
-    artistPage.setLoading(galleryLinkedEntry,galleryLinkedEntry,browseOptions.buttonVisible());
+    artistPage.setLoading(galleryEntry.linked,galleryEntry.linked,browseOptions.buttonVisible());
     if(order==="popular" && resultContext.kind!=="pid"){
       activeTagQuery=resultTag;activeSearchContext=resultContext;activeSearchFilters=requestedFilters;
       activeSearchSnapshotId=requestedSnapshotId;searchSurface="gallery";
@@ -1378,11 +1379,7 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
     activeSearchFilters = requestedFilters;
     activeSearchSnapshotId = data.snapshotId || requestedSnapshotId;
     if(["uid","tags"].includes(resultContext.kind)){
-      const key=gallerySortKey(),previous=galleryDefaultViews.get(key)?.source.snapshot;
-      if((manualRefresh || previous) && previous!==activeSearchSnapshotId){
-        galleryPopularViews.delete(key);
-        galleryPopularityJobs.set(key,{index:"",refresh:true});
-      }
+      galleryViews.acceptDefault(gallerySortKey(), activeSearchSnapshotId, manualRefresh);
     }
     searchPageCache.remember(searchPageCache.key(resultTag,page,requestedFilters,activeSearchSnapshotId),data);
     items = Array.isArray(data.items) ? data.items : [];
@@ -1646,8 +1643,8 @@ const artistPage = createArtistPage({
   changed:queueNavigationRecord,allowed:()=>!contextNavigationLocked(),escape:esc,
 });
 
-const galleryDefaultViews=new Map(),galleryPopularViews=new Map(),galleryPopularityJobs=new Map();
-let galleryIntent=null,galleryLinkedEntry=false,galleryDraftOrder="default",galleryPreferenceKind="tags",galleryStopRequested=false;
+const galleryViews = createGalleryViews(() => lastKnownAuthorizationGeneration);
+const galleryEntry = createGalleryEntry(galleryViews, artistLoads);
 $("#homeSortControl").innerHTML=popularitySortMarkup("data-home-sort");
 $("#homeSortControl").dataset.ready="1";
 $("#homeSortControl").querySelector("[data-home-sort]").onclick=()=>{
@@ -1657,7 +1654,7 @@ $("#homeSortControl").querySelector("[data-home-sort]").onclick=()=>{
 
 $("#searchSortControl").innerHTML=popularitySortMarkup("data-search-sort")+'<span id="searchSortStatus" class="popularity-status" role="status"></span>';
 $("#searchSortControl").dataset.ready="1";
-$("#searchSortControl").querySelectorAll("[data-search-sort]").forEach(button=>button.onclick=()=>void changeGallerySort(galleryDraftOrder==="popular"?"default":"popular"));
+$("#searchSortControl").querySelectorAll("[data-search-sort]").forEach(button=>button.onclick=()=>void changeGallerySort(galleryEntry.order==="popular"?"default":"popular"));
 $("#searchSortControl").querySelector("[data-popularity-start]").onclick=()=>void startGalleryLoad({refresh:galleryLoadComplete()});
 function syncHomeSortControl(){
   const root=$("#homeSortControl");if(root.dataset.ready!=="1")return;
@@ -1665,23 +1662,23 @@ function syncHomeSortControl(){
 }
 
 function galleryLoadComplete(){
-  return resultSelectionEnabled && !galleryIntent && galleryDraftOrder===(activeSearchFilters.order || 'default');
+  return resultSelectionEnabled && !galleryEntry.intent && galleryEntry.order===(activeSearchFilters.order || 'default');
 }
 function syncSearchSortControl(message){
   const root=$("#searchSortControl");
   if(root.dataset.ready!=="1")return;
-  root.hidden=activeSearchContext.kind==="uid" || (!resultSelectionEnabled && !galleryIntent && !searchPending) || searchSurface!=="gallery";
-  const order=galleryDraftOrder;
+  root.hidden=activeSearchContext.kind==="uid" || (!resultSelectionEnabled && !galleryEntry.intent && !searchPending) || searchSurface!=="gallery";
+  const order=galleryEntry.order;
   setPopularitySort(root,order);
-  const busy=galleryLinkedEntry && !galleryStopRequested && Boolean(searchPending || searchLifecycle.sorting);
-  setPopularityLoad(root,galleryLinkedEntry,busy,browseOptions.buttonVisible(),galleryLoadComplete());artistPage.setLoading(galleryLinkedEntry,busy,browseOptions.buttonVisible(),galleryLoadComplete());
+  const busy=galleryEntry.linked && !galleryEntry.stopping && Boolean(searchPending || searchLifecycle.sorting);
+  setPopularityLoad(root,galleryEntry.linked,busy,browseOptions.buttonVisible(),galleryLoadComplete());artistPage.setLoading(galleryEntry.linked,busy,browseOptions.buttonVisible(),galleryLoadComplete());
   if(activeSearchContext.kind==="uid"){
     const snapshot=artistPage.snapshot();if(snapshot.sort!==order)artistPage.setSort(order,snapshot.sortMessage);
   }
   if(message!==undefined)$("#searchSortStatus").textContent=message;
 }
 function setGallerySort(order,message=""){
-  galleryDraftOrder=order;
+  galleryEntry.setOrder(order);
   if(activeSearchContext.kind==="uid")artistPage.setSort(order,message);
   else{
     setPopularitySort($("#searchSortControl"),order);
@@ -1690,18 +1687,11 @@ function setGallerySort(order,message=""){
   syncSearchSortControl();
 }
 
-function gallerySortKey(){
-  return galleryViewKey(activeTagQuery,activeSearchFilters);
+function gallerySortKey() {
+  return galleryViews.key(activeTagQuery, activeSearchFilters);
 }
-function galleryViewKey(query,options){
-  const {order,popularityIndex,...filters}=options;
-  return JSON.stringify([lastKnownAuthorizationGeneration,query,filters]);
-}
-function rememberGalleryView(){
-  const key=gallerySortKey(),saved=capturePageState();saved.source.intent=null;
-  const views=activeSearchFilters.order==="popular"?galleryPopularViews:galleryDefaultViews;
-  views.delete(key);views.set(key,saved);
-  while(views.size>8)views.delete(views.keys().next().value);
+function rememberGalleryView() {
+  galleryViews.remember(gallerySortKey(), captureGalleryView());
 }
 function cancelGalleryPopularity() {
   if (searchLifecycle.cancelSort()) setGallerySort(activeSearchFilters.order === "popular" ? "popular" : "default");
@@ -1715,36 +1705,28 @@ function clearAccountViews(){
     cancelGalleryPopularity();
   }
   artistLoads.clear("popular");
-  galleryPopularViews.clear();
-  galleryPopularityJobs.clear();
+  galleryViews.clearPopularity();
 
-  // History and interrupted searches hold independent copies of the same sorted page.
-  function resetSortedPage(source){
-    if(source.filters.order!=="popular" || !["uid","tags"].includes(source.context.kind))return false;
-    const {order,popularityIndex,...filters}=source.filters;
-    const intent=source.linked ? {...source.intent,tag:source.query,page:1,filters,order,preferenceKind:source.preferenceKind} : null;
-    Object.assign(source,{filters,intent,snapshot:null,items:[],ready:false,page:1,pages:[1],first:1,through:1,
-      hasMore:false,ordering:false,loadedAt:0,sortMessage:"",count:"账号缓存已清除，请重新加载"});
-    return true;
-  }
   const previous=searchLifecycle.active?.previous;
-  if(previous && resetSortedPage(previous.source)){
+  if(previous && invalidateSortedSource(previous.source)){
     previous.hadCommittedResults=false;
     previous.count=previous.source.count;
   }
   const current=captureSearchState();
-  if(resetSortedPage(current))restoreResultPage(current);
-  pageHistory?.invalidateCachedViews(state=>resetSortedPage(state.source));
+  if(invalidateSortedSource(current))restoreResultPage(current);
+  pageHistory?.invalidateCachedViews(state=>invalidateSortedSource(state.source));
 }
 
 async function changeGallerySort(order){
   if(contextNavigationLocked())return;
-  galleryDraftOrder=order;browseOptions.choose(galleryPreferenceKind,order);
-  if(galleryIntent || galleryLinkedEntry && !browseOptions.automatic() || activeSearchContext.kind==="author"){
-    galleryStopRequested=true;cancelGalleryPopularity();cancelActiveSearch();
+  browseOptions.choose(galleryEntry.preferenceKind,order);
+  if(galleryEntry.intent || galleryEntry.linked && !browseOptions.automatic() || activeSearchContext.kind==="author"){
+    galleryEntry.waitForStart(order);
+    cancelGalleryPopularity();
+    cancelActiveSearch();
     artistPage.suspend();
-    if(galleryIntent)galleryIntent.order=order;
-    galleryDraftOrder=order;setGallerySort(order,"已选择，点击开始加载");return;
+    setGallerySort(order, "已选择，点击开始加载");
+    return;
   }
   if(activeSearchContext.kind==="pid"){
     activeSearchFilters={...activeSearchFilters,order};setGallerySort(order);queueNavigationRecord();return;
@@ -1752,21 +1734,21 @@ async function changeGallerySort(order){
   if(!resultSelectionEnabled)return;
   const key=gallerySortKey();
   preserveViewport(window,preparePageNavigation);checkpointNavigation();
-  if(order==="default"){
-    if(activeSearchFilters.order!=="popular"){setGallerySort("default");return;}
-    galleryPopularViews.set(key,capturePageState());
-    const saved=galleryDefaultViews.get(key);
-    if(saved){restoreSortedView(saved);queueNavigationRecord();}
-    else{const {order,popularityIndex,...filters}=activeSearchFilters;await search(activeTagQuery,1,filters,null,{preferenceKind:galleryPreferenceKind});}
+  if (order === "default" && activeSearchFilters.order !== "popular") {
+    setGallerySort("default");
     return;
   }
-  if(activeSearchFilters.order!=="popular"){
-    const saved=capturePageState();saved.artist.sort="default";saved.artist.sortMessage="";
-    galleryDefaultViews.set(key,saved);
-    while(galleryDefaultViews.size>8){const first=galleryDefaultViews.keys().next().value;galleryDefaultViews.delete(first);galleryPopularViews.delete(first);galleryPopularityJobs.delete(first);}
+  const saved = galleryViews.switchOrder(key, captureGalleryView(), order);
+  if (saved) {
+    restoreSortedView(saved);
+    queueNavigationRecord();
+    return;
   }
-  const saved=galleryPopularViews.get(key);
-  if(saved && !galleryPopularityJobs.has(key)){restoreSortedView(saved);queueNavigationRecord();return;}
+  if (order === "default") {
+    const {order, popularityIndex, ...filters} = activeSearchFilters;
+    await search(activeTagQuery, 1, filters, null, {preferenceKind: galleryEntry.preferenceKind});
+    return;
+  }
   await loadGalleryPopularity(1);
 }
 function restoreSortedView(saved){
@@ -1777,25 +1759,24 @@ async function loadGalleryPopularity(page,{artistLoad=null,refresh=false,signal=
   cancelGalleryPopularity();cancelSearchPrefetch();
   $("#searchFailure").replaceChildren();
   const task=searchLifecycle.beginSort(signal);
-  galleryStopRequested=false;
+  galleryEntry.reading("popular");
   const account=lastKnownAuthorizationGeneration,uid=activeSearchContext.value,filters={...activeSearchFilters};
   const author=activeSearchContext.kind==="uid",key=gallerySortKey();
   if (resultSelectionEnabled && filters.order === "popular") {
     task.page = page;
     renderPagination();
   }
-  if(refresh)galleryPopularityJobs.set(key,{index:"",refresh:true});
-  const queued=restoring?null:galleryPopularityJobs.get(key);
-  if(queued?.refresh)page=1;
-  let requestedIndex=queued?queued.index:filters.popularityIndex || "";
+  const request = galleryViews.beginPopularity(key, {refresh, restoring, page, index: filters.popularityIndex});
+  page = request.page;
+  let requestedIndex = request.index;
   setGallerySort("popular",author?"正在准备作者作品元数据…":"正在准备搜索候选池 · 最多 500 件…");
   try{
     const parameters={kind:author?"author":"search",uid:author?uid:"",query:author?"":activeTagQuery,fuzzy:String(Boolean(filters.fuzzy)),mode:filters.mode,workType:filters.workType,
       includeAi:String(filters.includeAi),startDate:filters.startDate || "",endDate:filters.endDate || "",page:String(page),
-      index:requestedIndex,refresh:queued?.refresh?"1":"0"};
+      index:requestedIndex,refresh:request.refresh?"1":"0"};
     const progress=state=>{
       if(task.isCurrent()){
-        if(!restoring)galleryPopularityJobs.set(key,{index:state.index,refresh:false});
+        request.checkpoint(state.index);
         setGallerySort("popular",state.ready?`${author?"全部可见作品":"本次搜索候选池"} · ${state.total} 件`:`已读取 ${state.loaded} 件${state.counted?` · 已核对 ${state.counted} 件收藏数`:""}${state.missing?` · ${state.missing} 件缺少收藏数`:""}，正在准备…`);
       }
     };
@@ -1806,8 +1787,7 @@ async function loadGalleryPopularity(page,{artistLoad=null,refresh=false,signal=
       }catch(error){
         if(restoring || !requestedIndex || !["cache_miss","source_changed"].includes(error.errorKind) ||
           signal.aborted || account!==lastKnownAuthorizationGeneration)throw error;
-        galleryPopularViews.delete(key);
-        galleryPopularityJobs.set(key,{index:"",refresh:true});
+        galleryViews.invalidate(key);
         page=1;
         return readPopularityPage(requestAccount,{...parameters,index:"",page:"1",refresh:"1"},events);
       }
@@ -1815,7 +1795,7 @@ async function loadGalleryPopularity(page,{artistLoad=null,refresh=false,signal=
     const result=await (artistLoad?artistLoad.read(task.signal,read,progress):read(task.signal,progress));
     if(!task.isCurrent() || account!==lastKnownAuthorizationGeneration)return false;
     task.page = null;
-    if(!restoring)galleryPopularityJobs.delete(key);
+    request.complete();
     searchGeneration++;
     items=result.items;currentPage=result.page;pageNumbers=[1,result.pages];firstAvailablePage=1;preloadedThrough=result.pages;
     searchHasMore=false;searchOrderingPending=false;resultSelectionEnabled=true;
@@ -1848,8 +1828,7 @@ async function openLinkedSearch(tag,returnTarget,options={}){
     const match=tag.match(/^\s*(pid|uid|author)\s*[:：]\s*(.+)$/i);
     const context=match?{kind:match[1].toLowerCase(),value:match[2].trim()}:{kind:"tags",value:tag};
     const filters=readSearchFilters(),order=options.order || browseOptions.order(context.kind);
-    galleryPreferenceKind=context.kind;galleryDraftOrder=order;galleryLinkedEntry=true;
-    galleryIntent={tag,page:options.page || 1,filters,returnTarget,order,preferenceKind:context.kind};
+    galleryEntry.open({tag, page: options.page || 1, filters, returnTarget, order, preferenceKind: context.kind});
     cancelSearchPrefetch();
     activeTagQuery=tag;activeSearchContext=context;activeSearchFilters={...filters};activeSearchSnapshotId=null;
     items=[];currentPage=1;pageNumbers=[1];preloadedThrough=1;firstAvailablePage=1;searchHasMore=false;searchOrderingPending=false;resultSelectionEnabled=false;
@@ -1859,52 +1838,41 @@ async function openLinkedSearch(tag,returnTarget,options={}){
     else artistPage.clear();
     $("#tag").value=tag;syncSearchKind();$("#tagTitle").textContent=context.value;$("#count").textContent="选择排序后点击开始加载";
     render();$("#pagination").innerHTML="";scrollToResults();setGallerySort(order);queueNavigationRecord();
-    if(browseOptions.automatic() || options.start || canResumeArtist())await startGalleryLoad();
+    if (galleryEntry.resume(context.kind, options.start || browseOptions.automatic())) await startGalleryLoad();
   }catch(error){if(revision===navigationRevision)announceToast(error.message);}
-}
-function artistLoadKey(intent,order){
-  return JSON.stringify([galleryViewKey(intent.tag,intent.filters),order,intent.page]);
-}
-function savedGalleryView(key,order){
-  if(order==="popular")return galleryPopularityJobs.has(key)?null:galleryPopularViews.get(key);
-  return galleryDefaultViews.get(key);
-}
-function canResumeArtist(){
-  if(!galleryIntent || galleryIntent.stopped || activeSearchContext.kind!=="uid")return false;
-  if(artistLoads.has(artistLoadKey(galleryIntent,galleryDraftOrder)))return true;
-  return savedGalleryView(galleryViewKey(galleryIntent.tag,galleryIntent.filters),galleryDraftOrder)?.source.linked;
 }
 async function startGalleryLoad({restoring=false,refresh=false}={}){
   if(searchPending || searchLifecycle.sorting){
-    const wanted=galleryDraftOrder;galleryStopRequested=true;
-    if(galleryIntent)galleryIntent={...galleryIntent,stopped:true};
+    const wanted = galleryEntry.order;
+    galleryEntry.stop();
     artistPage.suspend();
-    cancelGalleryPopularity();cancelActiveSearch();galleryDraftOrder=wanted;
+    cancelGalleryPopularity();
+    cancelActiveSearch();
+    galleryEntry.setOrder(wanted);
     if (!searchPending) renderPagination();
     syncSearchSortControl();return;
   }
   if((contextNavigationLocked() && !restoring) || selection.locked || workspaceSync.loading || pageRefreshPending)return;
-  if(galleryIntent?.stopped)galleryIntent={...galleryIntent,stopped:false};
-  const intent=galleryIntent || {tag:activeTagQuery,page:1,filters:{...activeSearchFilters},returnTarget:contextReturns.gallery,preferenceKind:galleryPreferenceKind};
-  const revision=navigationRevision,order=galleryDraftOrder;
-  const saved=savedGalleryView(galleryViewKey(intent.tag,intent.filters),order);
-  const loadKey=artistLoadKey(intent,order);
-  if(!refresh && !artistLoads.has(loadKey) && saved){
-    galleryIntent=null;
-    restoreSortedView({...saved,source:{...saved.source,intent:null,linked:galleryLinkedEntry,draft:order,preferenceKind:galleryPreferenceKind}});
-    syncSearchSortControl();queueNavigationRecord();return;
+  const revision = navigationRevision, order = galleryEntry.order;
+  const {saved, target: intent, artistLoad, manualRefresh} = galleryEntry.start(activeSearchContext.kind, {
+    tag: activeTagQuery, page: 1, filters: {...activeSearchFilters},
+    returnTarget: contextReturns.gallery, preferenceKind: galleryEntry.preferenceKind,
+  }, refresh);
+  if (saved) {
+    restoreSortedView(saved);
+    syncSearchSortControl();
+    queueNavigationRecord();
+    return;
   }
-  const artistLoad=activeSearchContext.kind==="uid"?artistLoads.acquire(loadKey,{...intent,order},refresh):null;
-  const manualRefresh=artistLoad?.refresh ?? refresh;
   const committed=await search(intent.tag,manualRefresh?1:intent.page,intent.filters,null,
     {artistLoad,manualRefresh,returnTarget:intent.returnTarget,order,preferenceKind:intent.preferenceKind});
   if(revision!==navigationRevision)return;
-  if(committed)galleryIntent=null;
+  if (committed) galleryEntry.committed();
   syncSearchSortControl();queueNavigationRecord();
 }
 function openArtistPage(userId,options={}){
   const source=preparePageNavigation();
-  if(source?.artist?.kind==="candidates" && !options.order)options={...options,order:galleryDraftOrder};
+  if(source?.artist?.kind==="candidates" && !options.order)options={...options,order:galleryEntry.order};
   const parent=source?.view==="discovery" || source?.view==="gallery" && source.artist?.kind!=="profile"?source
     : source?.view==="detail" && source.contextReturns.detail?pageHistory?.find(page=>page.key===source.contextReturns.detail.key && (page.view==="discovery" || page.view==="gallery" && page.artist?.kind!=="profile")):null;
   const tag=userId?`uid:${userId}`:`author:${options.name}`;
@@ -2046,7 +2014,7 @@ function render() {
   gallery.classList.add("in");
   grid.className = "grid";
   updateSelectionBar();
-  if(galleryIntent && !items.length){
+  if(galleryEntry.intent && !items.length){
     renderedAuthorWorks=null;
     galleryInteraction.clear();grid.innerHTML='<p class="empty-state">选好排序后，点击开始加载。</p>';return;
   }
@@ -2335,8 +2303,7 @@ function preparePageNavigation({record=true,keepNormalRead=false}={}) {
   pageHistory?.cancelRestore();
   pageRefreshController?.abort();pageRefreshController=null;pageRefreshPending=false;
   if(searchPending){
-    const load=searchLifecycle.active?.artistLoad;
-    if(load && !galleryIntent)galleryIntent=load.intent;
+    galleryEntry.leave(searchLifecycle.active?.artistLoad);
     const previous=searchLifecycle.reset({detachArtist:true});
     searchPending=false;searchGeneration++;
     if(previous){
@@ -2356,7 +2323,14 @@ function preparePageNavigation({record=true,keepNormalRead=false}={}) {
 function captureSearchState() {
   return {query:activeTagQuery,page:currentPage,filters:{...activeSearchFilters},context:{...activeSearchContext},snapshot:activeSearchSnapshotId,
       items:items.slice(),pages:pageNumbers.slice(),first:firstAvailablePage,through:preloadedThrough,hasMore:searchHasMore,
-      ordering:searchOrderingPending,ready:resultSelectionEnabled,label:$("#tagTitle").textContent,count:$("#count").textContent,loadedAt:searchLoadedAt,sortMessage:$("#searchSortStatus")?.textContent || "",intent:galleryIntent?structuredClone(galleryIntent):null,linked:galleryLinkedEntry,draft:galleryDraftOrder,preferenceKind:galleryPreferenceKind};
+      ordering:searchOrderingPending,ready:resultSelectionEnabled,label:$("#tagTitle").textContent,count:$("#count").textContent,loadedAt:searchLoadedAt,sortMessage:$("#searchSortStatus")?.textContent || "",...galleryEntry.snapshot()};
+}
+
+function captureGalleryView() {
+  return {
+    source:captureSearchState(),
+    artist:{...artistPage.snapshot(),...(galleryEntry.intent && searchPending?{paused:true}:{})},
+  };
 }
 
 function capturePageIdentity() {
@@ -2377,8 +2351,8 @@ function capturePageState() {
   form.includeAi=$("#includeAi").checked;form.fuzzySearch=$("#fuzzySearch").checked;
   return {
     key,view,baseView,cachedAt:Date.now(),authorization:lastKnownAuthorizationGeneration,
-    source:captureSearchState(),
-    form,searchSurface,account:accountView.snapshot(),discovery:discoveryView.snapshot(),reverse:sourceSearchView.snapshot(),accountOrigin,contextReturns:{...contextReturns},batch:document.body.classList.contains("batch-mode"),workspaceReturn,artist:{...artistPage.snapshot(),...(galleryIntent && searchPending?{paused:true}:{})},
+    ...captureGalleryView(),
+    form,searchSurface,account:accountView.snapshot(),discovery:discoveryView.snapshot(),reverse:sourceSearchView.snapshot(),accountOrigin,contextReturns:{...contextReturns},batch:document.body.classList.contains("batch-mode"),workspaceReturn,
     normal:normal.context ? {item:normal.item,context:normal.context,page:normalDetailView.state().page,offset:normal.pageOffset,loadedAt:normal.loadedAt} : null,
     normalId:normal?.artworkId || null,
     basket:basketPageOpen() ? {mode:basketReturnMode,id:basketDetail.item?.id || null,offset:basketDetail.pageOffset,artworkOffset:basketArtworkOffset,
@@ -2437,11 +2411,8 @@ function navigationPageLabel(page,current) {
 function assertNavigationAccount(state) {
   if(state.authorization!==null && state.authorization!==lastKnownAuthorizationGeneration)throw new Error("账号已变更，请重新打开页面");
 }
-function restoreGalleryChoice(source){
-  galleryIntent=source.intent || null;galleryLinkedEntry=Boolean(source.linked);galleryDraftOrder=source.draft || source.filters.order || "default";galleryPreferenceKind=source.preferenceKind || source.context.kind;
-}
 function restoreInterruptedSearch(previous){
-  const source=galleryLinkedEntry?{...previous.source,intent:galleryIntent,draft:galleryDraftOrder,linked:true,preferenceKind:galleryPreferenceKind}:previous.source;
+  const source = galleryEntry.linked ? {...previous.source, ...galleryEntry.snapshot()} : previous.source;
   restoreResultPage(source);
 }
 function restoreResultPage(source){
@@ -2450,7 +2421,7 @@ function restoreResultPage(source){
     && source.query===activeTagQuery && source.snapshot===activeSearchSnapshotId && source.page===currentPage
     && JSON.stringify(source.filters)===JSON.stringify(activeSearchFilters)
     && source.items.length===items.length && source.items.every((item,index)=>item===items[index]);
-  restoreGalleryChoice(source);
+  galleryEntry.restore(source);
   activeTagQuery=source.query;activeSearchContext={...source.context};activeSearchFilters={...source.filters};activeSearchSnapshotId=source.snapshot;
   items=source.items?.slice() || [];currentPage=source.page;pageNumbers=source.pages.slice();firstAvailablePage=source.first;preloadedThrough=source.through;
   searchHasMore=source.hasMore;searchOrderingPending=source.ordering;resultSelectionEnabled=source.ready && source.items!==null;searchLoadedAt=source.loadedAt;
@@ -2458,7 +2429,7 @@ function restoreResultPage(source){
   if(retainCards){syncResultSelectionControls();updateSelectionBar();void cloudControls.hydrate();}else render();
   renderPagination();syncSearchSortControl(source.sortMessage || "");
   scheduleSearchPrefetch(activeTagQuery,currentPage,activeSearchFilters,searchGeneration);
-  if(!resultSelectionEnabled && !galleryIntent)grid.innerHTML='<div class="empty-state"><b>准备就绪</b><p>输入标签后点击“开始寻找”。</p></div>';
+  if(!resultSelectionEnabled && !galleryEntry.intent)grid.innerHTML='<div class="empty-state"><b>准备就绪</b><p>输入标签后点击“开始寻找”。</p></div>';
 }
 async function restorePageState(state,scope) {
   scope.check();
@@ -2472,7 +2443,7 @@ async function restorePageState(state,scope) {
   $("#includeAi").checked=state.form.includeAi;$("#fuzzySearch").checked=state.form.fuzzySearch;
   syncSearchKind();syncDateInputs();
   const source=state.source;
-  if(source.items===null && state.baseView==="gallery")restoreGalleryChoice(source);
+  if(source.items===null && state.baseView==="gallery")galleryEntry.restore(source);
   if(source.items===null && state.baseView==="gallery" && source.filters.order==="popular" && ["tags","uid"].includes(source.context.kind) && !source.intent){
     activeTagQuery=source.query;activeSearchContext={...source.context};activeSearchFilters={...source.filters};
     if(!await scope.read(signal=>loadGalleryPopularity(source.page,{signal,restoring:true})))throw new Error("原排序页面读取失败，请重新准备人气排序");
@@ -2533,9 +2504,10 @@ async function restorePageState(state,scope) {
     downloadDefaultsTouched=true;
   }
   updateFormatHint();syncSearchScopedControls();syncPreviewResources();
-  if(state.baseView==="gallery" && galleryIntent && !galleryIntent.stopped){
-    if(canResumeArtist())void startGalleryLoad({restoring:true});
-    else if(browseOptions.automatic())await scope.read(()=>startGalleryLoad({restoring:true}));
+  if (state.baseView === "gallery") {
+    const resume = galleryEntry.resume(activeSearchContext.kind, browseOptions.automatic());
+    if (resume === "artist") void startGalleryLoad({restoring:true});
+    else if (resume === "automatic") await scope.read(() => startGalleryLoad({restoring:true}));
   }
   await scope.afterPaint(()=>applyPageScroll(state));
 }
@@ -2555,8 +2527,12 @@ async function refreshCurrentPage() {
   ugoiraPreview.invalidate([...previewScope.querySelectorAll("[data-ugoira-preview]")]
     .filter(host=>host.offsetParent!==null).map(host=>host.dataset.ugoiraPreview));
   if(surface===$("#discoveryPage")){await discoveryView.refresh();return;}
-  if(surface===window && galleryIntent){await startGalleryLoad();return;}
-  if(surface===window && searchSurface==="gallery" && ["uid","tags"].includes(activeSearchContext.kind) && activeSearchFilters.order==="popular"){galleryPopularViews.delete(gallerySortKey());await loadGalleryPopularity(1,{refresh:true});return;}
+  if(surface===window && galleryEntry.intent){await startGalleryLoad();return;}
+  if (surface === window && searchSurface === "gallery" && ["uid","tags"].includes(activeSearchContext.kind)
+      && activeSearchFilters.order === "popular") {
+    await loadGalleryPopularity(1, {refresh:true});
+    return;
+  }
   if(surface===$("#reversePage")){await sourceSearchView.refresh();return;}
   const revision=navigationRevision,controller=new AbortController();pageRefreshController=controller;
   const current=()=>{
@@ -2568,7 +2544,7 @@ async function refreshCurrentPage() {
     if(surface===$("#accountPage"))await accountView.refresh();
     else if(surface===$("#historyPage"))await historyView.refresh();
     else if(surface===window && (resultSelectionEnabled || (state.artist && state.artist.kind!=="none"))){
-      await search(activeTagQuery,currentPage,activeSearchFilters,null,{manualRefresh:true,preferenceKind:galleryPreferenceKind});
+      await search(activeTagQuery,currentPage,activeSearchFilters,null,{manualRefresh:true,preferenceKind:galleryEntry.preferenceKind});
     }else if(surface===$("#basketPage") || !normalDetail.item || document.body.classList.contains("batch-mode")){
       const failed=new Set([...$("#batchCollections").querySelectorAll("img.image-unavailable[data-basket-artwork]")].map(image=>image.dataset.basketArtwork));
       await workspaceSync.settled();current();await workspaceSync.restore();current();
@@ -2654,7 +2630,7 @@ function navigatePrimary(hash) {
     setWorkspace(null);
     if (hash === "#home") window.scrollTo({top: 0, behavior: "instant"});
     else $(hash).scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-    if(hash==="#gallery" && galleryIntent && !galleryIntent.stopped && (browseOptions.automatic() || canResumeArtist()))void startGalleryLoad();
+    if (hash === "#gallery" && galleryEntry.resume(activeSearchContext.kind, browseOptions.automatic())) void startGalleryLoad();
   }
 }
 
@@ -2675,7 +2651,7 @@ function closeLibrary({record=true}={}) {
   const target = workspaceReturn;
   workspaceReturn = null;
   setWorkspace(target);
-  if(record && !target && searchSurface==="gallery" && canResumeArtist())void startGalleryLoad();
+  if (record && !target && searchSurface === "gallery" && galleryEntry.resume(activeSearchContext.kind, false)) void startGalleryLoad();
 }
 
 $("#navHistory").onclick = () => openLibrary("history");
@@ -3492,7 +3468,7 @@ function navigateToPage(page) {
     openCapacityDialog(page);
     return;
   }
-  search(activeTagQuery, page, { ...activeSearchFilters }, activeSearchSnapshotId, {continuePage:page===currentPage && currentPageNeedsMoreResults(),preferenceKind:galleryPreferenceKind});
+  search(activeTagQuery, page, { ...activeSearchFilters }, activeSearchSnapshotId, {continuePage:page===currentPage && currentPageNeedsMoreResults(),preferenceKind:galleryEntry.preferenceKind});
   scrollToResults();
 }
 
@@ -3651,14 +3627,14 @@ $("#searchForm").onsubmit = async (event) => {
   catch(error){console.warn("Search will use the last available browsing preferences",error);}
   if(revision!==navigationRevision)return;
   try{
-    galleryLinkedEntry=false;galleryIntent=null;
+    galleryEntry.reset();
     await search(tag,1,filters,null,{returnTarget:null,order:browseOptions.order(kind),preferenceKind:kind});
   }catch(error){if(revision===navigationRevision)showSearchFailure("搜索未完成",error,()=>$("#searchForm").requestSubmit());}
 };
 
 cancelSearchButton.onclick = () => {
   if (!searchLifecycle.active) return;
-  if(galleryIntent)galleryIntent={...galleryIntent,stopped:true};
+  galleryEntry.stop();
   artistPage.suspend();
   cancelSearchButton.disabled = true;
   $("#count").textContent = "正在停止搜索…";
