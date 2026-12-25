@@ -1,6 +1,6 @@
 "use strict";
 
-globalThis.createAccountPage = function ({root,request,escape:esc,allowed,changed,openArtist,openArtwork,
+globalThis.createAccountPage = function ({root,request,escape:esc,allowed,changed,openArtist,openArtwork,readCacheRevision,
     choose,selected,canChoose=()=>true,installImages,attachUgoira,report,mode,signedIn,generation=()=>null,connectionChanged,settingsReady=()=>Promise.resolve(),autoPrepare=()=>true,getWork=()=>null,getAuthor=()=>null,openUpdates=()=>{},statistics=null}) {
   const header=root.querySelector("[data-account-profile]"),tools=root.querySelector("[data-account-tools]");
   const peopleRoot=root.querySelector("[data-account-people]"),grid=root.querySelector("[data-account-grid]");
@@ -329,12 +329,14 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
   async function acknowledge(authors,proofs,feedScope=null){
     const version=backgroundRevision,auth=generation();
     const entries=Object.entries(authors);
+    if(!entries.length)return;
+    const clearRevision=await readCacheRevision();
     for(let offset=0;offset<entries.length;offset+=250){
       const part=Object.fromEntries(entries.slice(offset,offset+250));
       if(version!==backgroundRevision || auth!==generation())return;
       const receipt=feedScope?{feedScope}:{proofs:Object.fromEntries(Object.keys(part).map(id=>[id,proofs[id]]))};
       const saved=await request('/api/account/seen',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({authors:part,...receipt,authorizationGeneration:auth})});
+        body:JSON.stringify({authors:part,...receipt,authorizationGeneration:auth,clearRevision})});
       if(version!==backgroundRevision || auth!==generation())return;
       const accepted=new Map(Object.entries(saved.accepted || {}));
       if(!accepted.size)continue;

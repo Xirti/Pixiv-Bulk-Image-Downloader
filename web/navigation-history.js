@@ -94,6 +94,10 @@ globalThis.createNavigationHistory = function ({capture,restore,changed,allowed,
   function cancelRestore(){if(restoring || activeRestore){revision++;activeRestore?.controller.abort();activeRestore=null;restoring=false;changed(status());}}
   function restoreSnapshot(state){cancelRestore();return restoreEntry(state,revision);}
   function find(predicate){for(let index=cursor;index>=0;index--)if(predicate(entries[index]))return entries[index];return null;}
+  function invalidateCachedViews(invalidate){
+    entries.forEach(invalidate);
+    if(cursor>=0)prune(entries,cursor);
+  }
   function goTo(key){for(let index=cursor-1;index>=0;index--)if(entries[index].key===key)return go(index-cursor);return Promise.resolve(false);}
-  return {record,canRecord,go,goTo,find,clear,cancelRestore,restore:restoreSnapshot,status,current:()=>entries[cursor] || null,previous:()=>cursor>0?entries[cursor-1]:null};
+  return {record,canRecord,go,goTo,find,clear,invalidateCachedViews,cancelRestore,restore:restoreSnapshot,status,current:()=>entries[cursor] || null,previous:()=>cursor>0?entries[cursor-1]:null};
 };

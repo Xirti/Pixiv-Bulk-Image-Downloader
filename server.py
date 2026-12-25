@@ -2863,7 +2863,7 @@ def search_pixiv_results(
                 _drop_search_session(session_key)
                 raise
         return {
-            "tag": "；".join(tags), "tags": list(tags), "tagGroups": [list(group) for group in tag_groups], "fuzzy": bool(fuzzy), "scope": scope,
+            "tag": "；".join(tags), "tags": list(tags), "tagGroups": [list(group) for group in tag_groups], "scope": scope,
             "total": session["identityIndex"].emitted_count, "reportedTotal": None,
             "page": page, "pages": available_pages[-1] if available_pages else 1,
             "pageNumbers": available_pages, "availablePages": available_pages,
@@ -4039,7 +4039,7 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             generation = self._cloud_generation(data)
             owner, method = CLOUD.context(generation)
-            with CLOUD.publication(generation, owner, method):
+            with CLOUD.publication(generation, owner, method, revision=data.get("clearRevision")):
                 if feed_scope is not None:
                     accepted = ACCOUNTS.visits.acknowledge(owner, authors, feed_scope=feed_scope)
                 elif authors is not None:
@@ -4873,11 +4873,12 @@ class Handler(SimpleHTTPRequestHandler):
                     cancel_event=stop, network_timeout=90,
                 )
                 item = detail.item
-                if item.get("workType") != "ugoira":
+                if str(item["id"]) != artwork_id or item.get("workType") != "ugoira":
                     yield None
                     return
                 context = build_download_context(chunk["context"]["kind"], chunk["context"]["value"])
-                if not _select_download(replace(plan, context=context), detail, [0]).pages:
+                upcoming_plan = replace(plan, groups={artwork_id: [0]}, context=context)
+                if not select_download(upcoming_plan, detail, LOCAL_CATALOG).pages:
                     yield None
                     return
                 with secure_staging_directory(save_root, prefix=".moku-ahead-") as cache_root:

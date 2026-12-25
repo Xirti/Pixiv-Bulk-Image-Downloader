@@ -30,7 +30,7 @@ _PUBLICATION_ID: ContextVar[tuple[str, str] | None] = ContextVar("download_publi
 
 def _receipt_row(request_id: str, fingerprint: str, payload: dict, root: Path) -> ReceiptRow:
     files = []
-    for relative in dict.fromkeys(payload.get("saved", []) + payload.get("skippedFiles", [])):
+    for relative in payload.get("saved", []) + payload.get("skippedFiles", []):
         info = artifact_file_state(root / relative)
         files.append([info["path"], info["size"], info["mtime"]])
     return request_id, fingerprint, json.dumps(payload, ensure_ascii=False), json.dumps(files, ensure_ascii=False)
@@ -207,7 +207,7 @@ class DownloadRequests:
                 raise corrupt
         if "pages" in payload:
             _check_file_counts(payload, payload["pages"])
-        paths = list(dict.fromkeys(paths))
+        # Match each reported output to one distinct file, including skipped pages.
         if len(files) != len(paths):
             raise corrupt
         receipt_root = None

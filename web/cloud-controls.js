@@ -407,6 +407,11 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
       }
     }finally{if(syncJob===job){syncBusy=false;syncRequest=null;syncJob=null;}if(sameEpoch(revision,generation)){notifySettings();setTimeout(()=>{void tick();},1100);}}
   }
+  async function readCacheRevision(){
+    if(cacheRevision===undefined)await hydrate();
+    if(clearing || cacheRevision===undefined)throw new Error("暂时无法确认账号缓存状态，请重试");
+    return cacheRevision;
+  }
   async function clearCache(){
     if(!session().logged){login();throw new Error("请先登录后清除当前账号缓存");}
     if(clearing)throw new Error("正在清除当前账号缓存");
@@ -533,6 +538,6 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
   }).observe(document.body,{subtree:true,childList:true});
   setInterval(()=>{void tick();},5000);
   return {get busy(){return busy.size>0 || checkingDefault===popupVersion;},canPrepareBackground:()=>!clearing && Date.now()>=autoNotBefore,
-    settled,
+    settled,readCacheRevision,
     setSession,hydrate,refresh,clearCache,savePreferences,ready,getPreferences:()=>({...prefs}),getSync:()=>structuredClone(syncState)};
 };

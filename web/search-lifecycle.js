@@ -168,6 +168,10 @@ globalThis.createArtistLoads = function (waitForPromiseOrAbort) {
     acquire,
     has: key => loads.has(key),
     get busy() { return [...loads.values()].some(load => load.pending); },
-    clear() { for (const load of loads.values()) load.cancel(); },
+    clear(order) {
+      for (const load of loads.values()) {
+        if (!order || load.intent.order === order) load.cancel();
+      }
+    },
   };
 };
