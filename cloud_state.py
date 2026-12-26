@@ -32,6 +32,9 @@ DEFAULT_ACCOUNT = {"bookmarkDefault": "ask", "followDefault": "ask", "bookmarkLa
                    "autoRanking": True, "autoFollowing": True, "autoRecommended": True,"updateDots":True}
 _APPEARANCE_SCOPE = "machine:appearance-v224"
 _APPEARANCE_KEYS = frozenset({"themeMode", "downloadNaming"})
+# Earlier releases reject unknown fields in both existing machine rows.
+_BASKET_SCOPE = "machine:basket-v230"
+_BASKET_KEYS = frozenset({"clearBasketAfterDownload"})
 
 
 def validate_preferences(raw):
@@ -211,6 +214,7 @@ class CloudState:
         """Combine common and newer settings without exposing the newer fields to older MOKU."""
         values = validate_preferences(machine)
         values.update(validate_preferences(cls._preference_row(db, _APPEARANCE_SCOPE)))
+        values.update(validate_preferences(cls._preference_row(db, _BASKET_SCOPE)))
         if scope is not None:
             values.update(validate_preferences(cls._preference_row(db, scope)))
         row = db.execute("SELECT version FROM preference_revision WHERE singleton=1").fetchone()
@@ -236,8 +240,9 @@ class CloudState:
     @classmethod
     def _save_preferences(cls, db, scope, changes):
         cls._move_appearance_preferences(db)
-        for key, fields in (("machine", DEFAULT_MACHINE.keys() - _APPEARANCE_KEYS),
-                            (_APPEARANCE_SCOPE, _APPEARANCE_KEYS), (scope, DEFAULT_ACCOUNT)):
+        for key, fields in (("machine", DEFAULT_MACHINE.keys() - _APPEARANCE_KEYS - _BASKET_KEYS),
+                            (_APPEARANCE_SCOPE, _APPEARANCE_KEYS), (_BASKET_SCOPE, _BASKET_KEYS),
+                            (scope, DEFAULT_ACCOUNT)):
             patch = {k: v for k, v in changes.items() if k in fields}
             if not patch:
                 continue
