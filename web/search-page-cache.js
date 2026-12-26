@@ -31,7 +31,7 @@ globalThis.createSearchPageCache = function ({cancelRequest,maxPages=8}) {
     return entry.promise;
   }
   function cancelWarm(keep=null){for(const [identity,entry] of entries)if(identity!==keep){if(entry.warm)drop(identity);else if(!entry.pending)entry.controller?.abort();}}
-  function prune(retained){for(const [identity,entry] of entries)if(!entry.warm && !retained.has(identity))drop(identity);}
+  function prune(retained){for(const [identity,entry] of entries)if(!entry.warm && !entry.pending && !retained.has(identity))drop(identity);}
   function warmKeys(){return [...entries].filter(([,entry])=>entry.warm).map(([identity])=>identity);}
   function clear(){for(const identity of entries.keys())drop(identity);}
   return {key,remember,promote,warm,cancelWarm,prune,warmKeys,cancel:drop,clear,has:identity=>entries.has(identity)};

@@ -33,26 +33,29 @@ globalThis.createSearchLifecycle = function ({cancelRequest, pages}) {
     warmTimer = scheduled;
   }
 
-  function cancelSort() {
+  function cancelSort(detach = false) {
     if (!sorting) return false;
     const previous = sorting;
     sorting = null;
+    if (!detach) previous.task.load?.cancel();
     previous.cancel();
     return true;
   }
 
-  function beginSort(parentSignal) {
+  function beginSort(parentSignal, load = null) {
     cancelSort();
     parentSignal?.throwIfAborted();
     const controller = new AbortController();
     const abort = () => controller.abort(parentSignal.reason);
     parentSignal?.addEventListener("abort", abort, {once: true});
     const task = {
+      load,
       signal: controller.signal,
       isCurrent: () => sorting?.task === task,
       finish() {
         parentSignal?.removeEventListener("abort", abort);
         if (!task.isCurrent()) return false;
+        load?.release();
         sorting = null;
         return true;
       },
@@ -68,20 +71,20 @@ globalThis.createSearchLifecycle = function ({cancelRequest, pages}) {
     cancelPrefetch(keepPage);
     if (!active) return false;
     active.controller.abort();
-    if (active.task.artistLoad) active.task.artistLoad.cancel();
+    if (active.task.load) active.task.load.cancel();
     else if (active.pageKey && active.pageKey !== keepPage) pages.cancel(active.pageKey);
     else if (!active.pageKey) void cancelRequest(active.requestId);
     return true;
   }
 
-  function begin(previous, {requestId, pageKey = null, artistLoad = null}) {
+  function begin(previous, {requestId, pageKey = null, load = null}) {
     const restore = active?.task.previous || previous;
     cancel(pageKey);
     const controller = new AbortController();
     const entry = {controller, requestId, pageKey, task: null};
     const task = {
       previous: restore,
-      artistLoad,
+      load,
       signal: controller.signal,
       async read(id, read, adoptedPage = null) {
         controller.signal.throwIfAborted();
@@ -99,15 +102,15 @@ globalThis.createSearchLifecycle = function ({cancelRequest, pages}) {
 
   function finish(task) {
     if (active?.task !== task) return false;
-    task.artistLoad?.release();
+    task.load?.release();
     active = null;
     return true;
   }
 
-  function reset({detachArtist = false} = {}) {
+  function reset({detach = false} = {}) {
     const previous = active?.task.previous;
     cancelSort();
-    if (detachArtist && active?.task.artistLoad) {
+    if (detach && active?.task.load) {
       cancelPrefetch();
       active.controller.abort();
     } else {
@@ -120,27 +123,34 @@ globalThis.createSearchLifecycle = function ({cancelRequest, pages}) {
   return {
     begin, cancel, finish, reset, beginSort, cancelSort, prefetch, cancelPrefetch,
     get active() { return active?.task || null; },
+    get load() { return active?.task.load || sorting?.task.load; },
     get paging() { return active?.task.page != null ? active.task : sorting?.task; },
     get sorting() { return Boolean(sorting); },
   };
 };
 
-// Only the current page owns rendering. A linked artist read can outlive that page.
+// Only the current page owns rendering. The underlying request survives navigation.
 globalThis.createArtistLoads = function (waitForPromiseOrAbort) {
   const loads = new Map();
 
   function acquire(key, intent, refresh) {
     if (loads.has(key)) return loads.get(key);
     const controller = new AbortController();
-    let result, latest, listener;
+    let result, candidates, latest, listener;
     const load = {
-      intent, refresh, pending: true,
+      key, intent, refresh, pending: true,
       get started() { return Boolean(result); },
+      readCandidates(signal, start) {
+        signal.throwIfAborted();
+        candidates ??= start(controller.signal).finally(() => { load.pending = false; });
+        return waitForPromiseOrAbort(candidates, signal);
+      },
       read(signal, start, progress) {
         signal.throwIfAborted();
         listener = progress;
         if (latest) listener(latest);
         if (!result) {
+          load.pending = true;
           result = start(controller.signal, state => {
             latest = state;
             listener?.(state);
@@ -166,6 +176,7 @@ globalThis.createArtistLoads = function (waitForPromiseOrAbort) {
 
   return {
     acquire,
+    get: key => loads.get(key),
     has: key => loads.has(key),
     get busy() { return [...loads.values()].some(load => load.pending); },
     clear(order) {

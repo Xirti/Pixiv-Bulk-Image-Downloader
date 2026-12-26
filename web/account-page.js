@@ -20,6 +20,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
   let updatePreferences={detect:true,dots:true},updates={public:{},private:{}},checkingUpdates=null;
   let updateController=new AbortController();
   const acknowledged=new Map();
+  const pendingFeedReceipts=new Set();
   const pendingUpdateScopes=new Set();
   const completedScans=new Map();
   const obsoletePage=(scan,scope,tag,offset)=>Boolean(tag) || !scan[scope]?.includes(offset);
@@ -244,7 +245,13 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
   function syncPeopleStatus(){
     const enabled=updatePreferences.detect && updatePreferences.dots;
     const dot=tools.querySelector('[data-account-updates] .update-dot');
-    if(dot)dot.hidden=!enabled || !Object.values(updates[state.scope]).some(unreadFeed);
+    if(dot)dot.hidden=!enabled || !Object.entries(updates[state.scope]).some(([id,row])=>{
+      if(!unreadFeed(row))return false;
+      for(const receipt of pendingFeedReceipts){
+        if(receipt.scope===state.scope && receipt.authors[id]>=row.latestObserved)return false;
+      }
+      return true;
+    });
     peopleRoot.querySelectorAll('[data-person]').forEach(card=>{
       const person=data?.people?.[Number(card.dataset.person)];if(!person)return;
       const observed=updates[state.scope][person.id];
@@ -309,21 +316,29 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
     })().finally(()=>{if(checkingUpdates?.task===task)checkingUpdates=null;});
     checkingUpdates={task,network,continuing};return task;
   }
-  // Freeze the visible notice at entry. A later scan can still light the dot while the feed loads.
+  // Capture the account at entry, but the unread timestamps only once the feed
+  // is visible. A scan can finish while the first page is still loading.
   function beginFeedVisit(scope){
     if(!updatePreferences.detect || !signedIn())return null;
     const version=backgroundRevision,auth=generation();
     const scopes=scope==='all'?['public','private']:[scope];
-    const receipts=scopes.map(name=>{
-      const authors={};
-      for(const [id,row] of Object.entries(updates[name])){
-        if(unreadFeed(row))authors[id]=row.latestObserved;
-      }
-      return {name,authors};
-    });
     return async ()=>{
       if(version!==backgroundRevision || auth!==generation() || !updatePreferences.detect)return;
-      await Promise.all(receipts.map(({name,authors})=>acknowledge(authors,null,name)));
+      await Promise.all(scopes.map(async name=>{
+        const authors={};
+        for(const [id,row] of Object.entries(updates[name])){
+          if(unreadFeed(row))authors[id]=row.latestObserved;
+        }
+        if(!Object.keys(authors).length)return;
+        const receipt={scope:name,authors};
+        pendingFeedReceipts.add(receipt);
+        syncPeopleStatus();
+        try{
+          await acknowledge(authors,null,name);
+        }finally{
+          if(pendingFeedReceipts.delete(receipt))syncPeopleStatus();
+        }
+      }));
     };
   }
   async function acknowledge(authors,proofs,feedScope=null){
@@ -631,7 +646,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
     bioReads.clear();
     controller?.abort();controller=null;reads.clear();revision++;profile=null;tags=null;data=null;own=null;ownMode=null;
     state=keepView?{...state,offset:0,page:1,trail:[],scroll:keepScroll?state.scroll:0}:empty();restoreTop=state.scroll;positions.clear();
-    updates={public:{},private:{}};acknowledged.clear();pendingUpdateScopes.clear();completedScans.clear();relationRevisions.clear();
+    updates={public:{},private:{}};acknowledged.clear();pendingFeedReceipts.clear();pendingUpdateScopes.clear();completedScans.clear();relationRevisions.clear();
     interaction.clear();ownInteraction.clear();
     cache.clear();worksCache.clear();ownCache.clear();avatars.clear();
     for(const node of [header,ownGrid,peopleRoot,grid])node.innerHTML="";

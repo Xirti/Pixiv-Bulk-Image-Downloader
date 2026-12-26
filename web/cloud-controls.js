@@ -2,7 +2,7 @@
 
 // One relationship owner for every card/detail. It never touches download selection or images.
 globalThis.createCloudControls = function ({request,session,login,report,changed,preferencesChanged,official,cachedTags=()=>null,captureAccountCounts=()=>null,cleared=()=>{},prepareAccount=()=>Promise.resolve(),clearStarted=()=>Promise.resolve(),checkUpdates=()=>Promise.resolve({})}) {
-  const defaults={bookmarkDefault:"ask",followDefault:"ask",bookmarkLast:"private",followLast:"private",autoSync:true,syncMinutes:"10",autoRanking:true,autoFollowing:true,autoRecommended:true,saveRoot:"",createFolder:true,mediaMemory:"normal",previewLayout:"adaptive",previewAction:"expand",previewSize:"large",sensitiveMask:"both",autoLoadPages:false,orderTags:"default",orderAuthor:"default",orderUid:"default",orderPid:"default",orderRecommended:"default",orderRanking:"default",showLoadButton:true,updateDots:true};
+  const defaults={bookmarkDefault:"ask",followDefault:"ask",bookmarkLast:"private",followLast:"private",autoSync:true,syncMinutes:"10",autoRanking:true,autoFollowing:true,autoRecommended:true,saveRoot:"",createFolder:true,clearBasketAfterDownload:true,mediaMemory:"normal",previewLayout:"adaptive",previewAction:"expand",previewSize:"large",sensitiveMask:"both",autoLoadPages:false,orderTags:"default",orderAuthor:"default",orderUid:"default",orderPid:"default",orderRecommended:"default",orderRanking:"default",showLoadButton:true,updateDots:true};
   let prefs={...defaults},states={bookmark:new Map(),follow:new Map()},syncState={},owner=null;
   let epoch=0,sessionKey="",settingsPromise=null,prefsLoaded=false,hydration=null,hydrationAgain=null,hydratingKey="",timer=null,syncError="";
   let popup=null,anchor=null,popupVersion=0,checkingDefault=null,syncBusy=false,lastSyncAttempt=0,syncTurn=0;
@@ -539,5 +539,6 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
   setInterval(()=>{void tick();},5000);
   return {get busy(){return busy.size>0 || checkingDefault===popupVersion;},canPrepareBackground:()=>!clearing && Date.now()>=autoNotBefore,
     settled,readCacheRevision,
+    get preferencesLoaded(){return prefsLoaded;},
     setSession,hydrate,refresh,clearCache,savePreferences,ready,getPreferences:()=>({...prefs}),getSync:()=>structuredClone(syncState)};
 };

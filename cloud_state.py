@@ -22,7 +22,7 @@ class NamingConflictError(ValueError):
         self.current = current
 
 
-DEFAULT_MACHINE = {"saveRoot": "", "createFolder": True, "previewLayout":"adaptive",
+DEFAULT_MACHINE = {"saveRoot": "", "createFolder": True, "clearBasketAfterDownload": True, "previewLayout":"adaptive",
                    "previewAction":"expand", "previewSize":"large", "sensitiveMask":"both", "autoLoadPages":False,"showLoadButton":True,
                    "orderTags":"default", "orderAuthor":"default", "orderUid":"default", "orderPid":"default",
                    "orderRecommended":"default", "orderRanking":"default", "mediaMemory":"normal",
@@ -62,7 +62,7 @@ def validate_preferences(raw):
             valid = isinstance(value, str) and value in {"ask", "public", "private"}
         elif key in {"bookmarkLast", "followLast"}:
             valid = isinstance(value, str) and value in {"public", "private"}
-        elif key in {"autoSync", "createFolder", "autoRanking", "autoFollowing", "autoRecommended", "autoLoadPages","showLoadButton","updateDots"}:
+        elif key in {"autoSync", "createFolder", "clearBasketAfterDownload", "autoRanking", "autoFollowing", "autoRecommended", "autoLoadPages","showLoadButton","updateDots"}:
             valid = type(value) is bool
         elif key == "saveRoot":
             valid = isinstance(value, str) and len(value) <= 4096 and not any(ord(c) < 32 for c in value)

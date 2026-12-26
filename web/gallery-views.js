@@ -142,10 +142,8 @@ globalThis.createGalleryEntry = function (views, loads) {
 
   function resume(kind, automatic) {
     if (!intent || intent.stopped) return null;
-    if (kind === "uid") {
-      const {running, saved} = lookup(intent);
-      if (running || saved?.source.linked) return "artist";
-    }
+    const {running, saved} = lookup(intent);
+    if (running || (kind === "uid" && saved?.source.linked)) return "artist";
     return automatic ? "automatic" : null;
   }
 
@@ -157,7 +155,7 @@ globalThis.createGalleryEntry = function (views, loads) {
       intent = null;
       return {saved: {...saved, source: {...saved.source, ...snapshot()}}};
     }
-    const artistLoad = kind === "uid" ? loads.acquire(loadKey, {...target, order: draft}, refresh) : null;
+    const artistLoad = loads.acquire(loadKey, {...target, order: draft}, refresh);
     return {target, artistLoad, manualRefresh: artistLoad?.refresh ?? refresh};
   }
 

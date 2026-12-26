@@ -308,6 +308,7 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
     if(pending || sorting){cancelLoad();return;}
     if(!allowed() && !restoring)return;
     if(settingsRetry)return open(settingsRetry,true);
+    if(state.kind==='following' && !finishFeedVisit)finishFeedVisit=beginFeedVisit(state.scope);
     const key=sourceKey(state);
     const checkpoint=refresh?'':refreshRequired.get(key) || '';
     refresh ||= refreshRequired.has(key);

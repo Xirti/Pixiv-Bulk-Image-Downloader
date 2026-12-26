@@ -117,6 +117,19 @@ globalThis.createSelectionStore = function ({maxPages = 1000, onChange = () => {
       return {accepted: true};
     },
     remove(ids) { return remove(ids); },
+    // Completion owns the download lock. A resumed task may cover only part
+    // of today's basket, including just a few pages of a selected work.
+    removeDownloaded(groups) {
+      const before = pageCount;
+      for (const {id, pages} of groups) {
+        const row = records.get(String(id));
+        if (!row) continue;
+        for (const page of pages) if (row.pages.delete(page)) pageCount--;
+        if (!row.pages.size) records.delete(row.id);
+      }
+      if (pageCount !== before) onChange();
+      return before - pageCount;
+    },
     // Revocation must clear old-account choices even while a download is locked.
     revoke(ids) {
       const result = remove(ids, true);
