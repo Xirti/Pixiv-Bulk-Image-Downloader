@@ -731,17 +731,28 @@ class AccountCache:
         with self.lock, closing(self._connect()) as db, db:
             if any(self._is_display_key(key) for key, _ in pages):
                 self._begin_display_cache(db, owner, method, write=True, revision=revision)
-            for key, _ in pages:
-                self._restart_relation_pages(db, owner, method, key)
+            self._restart_relation_pages(db, owner, method, (key for key, _ in pages))
             self._save_rows(db,owner,method,pages)
 
-    def _restart_relation_pages(self, db, owner, method, key):
-        if key[0] != "data" or key[1] not in RELATION_VIEWS or key[4] != 0:
+    def _restart_relation_pages(self, db, owner, method, keys):
+        # A foreground request and a scan can both replace a partial Web
+        # list. Retire its marker atomically with the matching new head.
+        heads = [key for key in keys if key[0] == "data" and key[1] in RELATION_VIEWS and key[4] == 0]
+        if not heads:
             return
-        view, scope = key[1], key[3]
-        tag = key[5] if view == "bookmarks" else ""
-        # A newly fetched head starts a new list. Content modes share the same
-        # App continuation, so none may keep pages from the previous head.
+        if method == "web":
+            db.executemany("DELETE FROM cached WHERE owner=? AND method='web' AND key=?",
+                           ((owner, json.dumps(self.web_relation_group(key))) for key in heads))
+        # A scan publishes four content modes together. They share the same
+        # list and App continuation, so restart each list only once.
+        lists = {(key[1], key[3], key[5] if key[1] == "bookmarks" else "") for key in heads}
+        for view, scope, tag in lists:
+            self._discard_relation_list(db, owner, method, view, scope, tag)
+        # Fence in-flight tails, including ones that have no cached row yet.
+        self._advance_page_epochs(db, owner, method, {key[1] for key in heads})
+
+    @staticmethod
+    def _discard_relation_list(db, owner, method, view, scope, tag):
         db.execute("DELETE FROM cached WHERE owner=? AND method=? AND json_extract(key,'$[0]')='data' "
             "AND json_extract(key,'$[1]')=? AND json_extract(key,'$[3]')=?" +
             (" AND json_extract(key,'$[5]')=?" if view == "bookmarks" else ""),
@@ -755,9 +766,6 @@ class AccountCache:
                 "AND json_extract(key,'$[0]') IN ('cursor','cursor-state') "
                 "AND json_extract(key,'$[1]')=? AND json_extract(key,'$[2]')=json(?)",
                 (owner, method, path, json.dumps(sorted(params.items()))))
-        # Also fence a tail fetched before this head when that tail was not
-        # cached yet. Its rowid alone cannot reveal the overlap.
-        self._advance_page_epochs(db, owner, method, (view,))
 
     def read_popularity(self, owner, method, key, *, revision, warm=None):
         with self.lock, closing(self._connect()) as db:
@@ -894,14 +902,7 @@ class AccountCache:
             self._check_clear_revision(db, owner, clear_revision)
             if self._page_version(db, owner, method, key) != expected:
                 raise AccountError("cache_changed", "账号列表已更新，请重新打开页面")
-            if method == "web" and key[1] in {"bookmarks", "following"} and not key[4]:
-                group = self.web_relation_group(key)
-                if self._web_relation_rebase(db, owner, group):
-                    db.execute("DELETE FROM cached WHERE owner=? AND method='web' AND "
-                               "(key=? OR json_remove(key,'$[4]')=json(?))",
-                               (owner, json.dumps(group), json.dumps([*key[:4], *key[5:]])))
-                    self._advance_page_epochs(db, owner, method, (key[1],))
-            self._restart_relation_pages(db, owner, method, key)
+            self._restart_relation_pages(db, owner, method, (key,))
             self._save_rows(db, owner, method, [(key, result)])
             if cursor is not None:
                 self._save_cursor(db, owner, method, ["cursor", cursor.path, cursor.params, result["nextOffset"]],

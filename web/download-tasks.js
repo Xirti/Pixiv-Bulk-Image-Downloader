@@ -34,16 +34,20 @@ globalThis.createDownloadTasks = function ({
     pending.set(task.id, task);
   }
 
-  function restore(tasks) {
+  function restore(tasks, unavailable = []) {
     const previous = new Map(pending);
     pending.clear();
     for (const saved of tasks) {
       const local = previous.get(saved.id) ?? unregistered.get(saved.kind);
       const restored = {revision: 0, ...saved, persisted: true, authorizationRevision: generation};
-      if (local?.id === saved.id && local.remainingChunks.length) {
+      // The queue persists the original single-work pages or the verified
+      // basket selection, even after completed chunks leave the transfer list.
+      restored.signature = retrySignature(restored.kind, restored.taskOptions, restored.selectionKey);
+      if (local?.id === saved.id && !local.unavailable && local.remainingChunks.length) {
         const head = saved.remainingChunks[0].requestId;
         // Only an unchanged queue can still be waiting for our local write.
         if (local.persisted && local.revision === restored.revision
+            && (local.selectionKey ?? null) === (saved.selectionKey ?? null)
             && (local.pendingEdit || head === (local.pendingCheckpoint || local.remainingChunks[0].requestId))) {
           register(local);
           continue;
@@ -57,6 +61,10 @@ globalThis.createDownloadTasks = function ({
         }
       }
       register(restored);
+    }
+    for (const task of unavailable) {
+      forgetTaskRetry(task.id);
+      register({...task, unavailable: true, persisted: true, authorizationRevision: generation});
     }
   }
 
@@ -131,14 +139,30 @@ globalThis.createDownloadTasks = function ({
     return JSON.stringify(sorted.map(([id, pages]) => ({id, pages: [...pages].sort((a, b) => a - b)})));
   }
 
+  function retrySignature(kind, taskOptions, selection) {
+    if (kind === "batch" && !selection) return null;
+    const options = kind === "single" ? taskOptions.body : taskOptions;
+    const target = kind === "single" ? [options.id, options.pages, contextKey(options.context)] : selection;
+    // Restoring a task can reorder JSON fields. Transfer mode and the current
+    // naming preset may change, but resuming keeps the original chunks and rule.
+    return JSON.stringify([target, options.quality, options.ugoiraFormat, options.saveRoot,
+      options.createFolder, options.groupArtworks, options.skipExisting]);
+  }
+
   function prepare(chunks, taskOptions, kind) {
-    // An existing task keeps its actual chunks, request IDs and naming rule.
-    // Transfer mode and preset selection can change while that task is paused.
-    const pages = chunks.flatMap(chunk => chunk.groups.flatMap(group =>
-      group.pages.map(page => [group.id, page, contextKey(chunk.context)])));
-    const signature = JSON.stringify({pages, taskOptions}, (key, value) => key === "namingRule" ? undefined : value);
+    const selection = kind === "batch" ? selectionKey(chunks.flatMap(chunk => chunk.groups)) : null;
+    const signature = retrySignature(kind, taskOptions, selection);
+    const origins = new Map();
+    if (kind === "batch") {
+      for (const chunk of chunks) {
+        for (const group of chunk.groups) origins.set(group.id, contextKey(chunk.context));
+      }
+    }
     for (const task of [...pending.values(), ...unregistered.values()]) {
-      if (task.kind === kind && task.signature === signature && task.remainingChunks.length) return task;
+      if (task.kind !== kind || task.signature !== signature || !task.remainingChunks.length) continue;
+      if (kind === "batch" && task.remainingChunks.some(chunk =>
+        chunk.groups.some(group => origins.get(group.id) !== contextKey(chunk.context)))) continue;
+      return task;
     }
     return {
       id: nextDownloadRequestId(),
@@ -146,7 +170,7 @@ globalThis.createDownloadTasks = function ({
       chunkPolicy: "animation-artwork-v1",
       taskOptions: JSON.parse(JSON.stringify(taskOptions)),
       signature,
-      selectionKey: kind === "batch" ? selectionKey(chunks.flatMap(chunk => chunk.groups)) : null,
+      selectionKey: selection,
       authorizationRevision: generation,
       remainingChunks: chunks.map((chunk) => ({ ...chunk, context: chunk.context || {kind: "tags", value: "原创"}, requestId: nextDownloadRequestId() })),
       savedCount: 0,
@@ -275,15 +299,15 @@ globalThis.createDownloadTasks = function ({
 
   async function adjust(task, quality, ugoiraFormat) {
     if (task.pendingEdit) await saveDownloadTask(task);
-    const updated = {...task, taskOptions: structuredClone(task.taskOptions), signature: "",
+    const updated = {...task, taskOptions: structuredClone(task.taskOptions),
       remainingChunks: task.remainingChunks.map(chunk => ({...chunk, requestId: nextDownloadRequestId()}))};
     const options = updated.kind === "single" ? updated.taskOptions.body : updated.taskOptions;
     options.quality = quality;
     options.ugoiraFormat = ugoiraFormat;
+    updated.signature = retrySignature(updated.kind, updated.taskOptions, updated.selectionKey);
     delete updated.conversionFailure;
     // Keep the old task and request IDs intact if the write fails.
     await saveDownloadTask(updated, task);
-    forgetTaskRetry(task.id);
     return updated;
   }
 
@@ -389,7 +413,10 @@ globalThis.createDownloadTasks = function ({
         pending.delete(task.id);
         throw Object.assign(new Error("任务已移除，列表已更新"), {taskConflict: true});
       }
+      // Migration may have discovered that the old basket selection is unverifiable.
+      delete task.selectionKey;
       Object.assign(task, state.task);
+      task.signature = retrySignature(task.kind, task.taskOptions, task.selectionKey);
       if (task.remainingChunks.length) pending.set(task.id, task);
       else pending.delete(task.id);
       running.checking = false;
@@ -400,6 +427,7 @@ globalThis.createDownloadTasks = function ({
   }
 
   async function run(task, reportProgress = () => {}) {
+    if (task.unavailable) throw new Error("任务记录不完整，请移除后重新发起下载");
     if (active) throw new Error("已有下载正在运行");
     if (!owns(task)) throw new Error("Pixiv 账户状态已变更，请重新确认下载");
     const running = {task, chunk: null, pauseRequested: false, pauseInFlight: false, startedAt: performance.now()};

@@ -35,6 +35,8 @@ _APPEARANCE_KEYS = frozenset({"themeMode", "downloadNaming"})
 # Earlier releases reject unknown fields in both existing machine rows.
 _BASKET_SCOPE = "machine:basket-v230"
 _BASKET_KEYS = frozenset({"clearBasketAfterDownload"})
+_SEPARATE_ROWS = ((_APPEARANCE_SCOPE, _APPEARANCE_KEYS), (_BASKET_SCOPE, _BASKET_KEYS))
+_SEPARATE_KEYS = _APPEARANCE_KEYS | _BASKET_KEYS
 
 
 def validate_preferences(raw):
@@ -202,19 +204,28 @@ class CloudState:
         db.execute("INSERT OR REPLACE INTO preferences VALUES(?,?)", (scope, json.dumps(value)))
 
     @classmethod
-    def _move_appearance_preferences(cls, db):
+    def _split_machine_preferences(cls, db):
         machine = cls._preference_row(db, "machine")
-        appearance = {key: machine.pop(key) for key in _APPEARANCE_KEYS if key in machine}
-        if appearance:
-            cls._store_preference_row(db, _APPEARANCE_SCOPE, {**cls._preference_row(db, _APPEARANCE_SCOPE), **appearance})
-            cls._store_preference_row(db, "machine", machine)
+        if machine.keys().isdisjoint(_SEPARATE_KEYS):
+            return machine
+        for scope, keys in _SEPARATE_ROWS:
+            legacy = {key: machine.pop(key) for key in keys if key in machine}
+            if not legacy:
+                continue
+            current = cls._preference_row(db, scope)
+            # Keep the existing appearance migration. A legacy basket field
+            # must not undo a later choice saved in the dedicated row.
+            merged = {**legacy, **current} if scope == _BASKET_SCOPE else {**current, **legacy}
+            cls._store_preference_row(db, scope, merged)
+        cls._store_preference_row(db, "machine", machine)
+        return machine
 
     @classmethod
     def _preferences_snapshot(cls, db, scope, machine):
         """Combine common and newer settings without exposing the newer fields to older MOKU."""
         values = validate_preferences(machine)
-        values.update(validate_preferences(cls._preference_row(db, _APPEARANCE_SCOPE)))
-        values.update(validate_preferences(cls._preference_row(db, _BASKET_SCOPE)))
+        for row, _ in _SEPARATE_ROWS:
+            values.update(validate_preferences(cls._preference_row(db, row)))
         if scope is not None:
             values.update(validate_preferences(cls._preference_row(db, scope)))
         row = db.execute("SELECT version FROM preference_revision WHERE singleton=1").fetchone()
@@ -227,22 +238,20 @@ class CloudState:
         with self.lock, closing(self._connect()) as db:
             db.execute("BEGIN")
             machine = self._preference_row(db, "machine")
-            if not (machine.keys() & _APPEARANCE_KEYS):
+            if machine.keys().isdisjoint(_SEPARATE_KEYS):
                 return self._preferences_snapshot(db, scope, machine)
         with self._write() as db:
             # Re-read under the writer lock. A concurrent process may have updated either row.
-            self._move_appearance_preferences(db)
-            return self._preferences_snapshot(db, scope, self._preference_row(db, "machine"))
+            return self._preferences_snapshot(db, scope, self._split_machine_preferences(db))
 
     def preferences(self, scope):
         return self.preferences_snapshot(scope)["settings"]
 
     @classmethod
     def _save_preferences(cls, db, scope, changes):
-        cls._move_appearance_preferences(db)
-        for key, fields in (("machine", DEFAULT_MACHINE.keys() - _APPEARANCE_KEYS - _BASKET_KEYS),
-                            (_APPEARANCE_SCOPE, _APPEARANCE_KEYS), (_BASKET_SCOPE, _BASKET_KEYS),
-                            (scope, DEFAULT_ACCOUNT)):
+        cls._split_machine_preferences(db)
+        for key, fields in (("machine", DEFAULT_MACHINE.keys() - _SEPARATE_KEYS),
+                            *_SEPARATE_ROWS, (scope, DEFAULT_ACCOUNT)):
             patch = {k: v for k, v in changes.items() if k in fields}
             if not patch:
                 continue

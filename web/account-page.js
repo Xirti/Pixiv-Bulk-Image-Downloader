@@ -276,8 +276,13 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
     const valid=()=>!signal.aborted && updatePreferences.detect && signedIn() && generation()===auth;
     if(checkingUpdates){
       const pending=checkingUpdates;
-      if(!network || pending.network && (continuing || !pending.continuing))return pending.task;
-      return pending.task.then(()=>valid()?checkUpdates({network,continuing}):{hasMore:false});
+      if(network && pending.network && (continuing || !pending.continuing))return pending.task;
+      const recheck=()=>valid()?checkUpdates({network,continuing}):{hasMore:false};
+      if(network)return pending.task.then(recheck);
+      // The public snapshot may already be stale while the private scope
+      // is still loading. Coalesce explicit rereads after the current scan.
+      pending.reread ??= pending.task.then(recheck);
+      return pending.reread;
     }
     let task;task=(async()=>{
       let combined=profile?.method==="web";
@@ -316,14 +321,15 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
     })().finally(()=>{if(checkingUpdates?.task===task)checkingUpdates=null;});
     checkingUpdates={task,network,continuing};return task;
   }
-  // Capture the account at entry, but the unread timestamps only once the feed
-  // is visible. A scan can finish while the first page is still loading.
+  // A visit belongs to the account's notification state, which clear() replaces.
+  // Stopping automatic sync only retires background reads, not a visible visit.
+  // Take the timestamps at first paint so a scan during loading is included.
   function beginFeedVisit(scope){
     if(!updatePreferences.detect || !signedIn())return null;
-    const version=backgroundRevision,auth=generation();
+    const notices=updates,auth=generation();
     const scopes=scope==='all'?['public','private']:[scope];
     return async ()=>{
-      if(version!==backgroundRevision || auth!==generation() || !updatePreferences.detect)return;
+      if(notices!==updates || auth!==generation() || !updatePreferences.detect)return;
       await Promise.all(scopes.map(async name=>{
         const authors={};
         for(const [id,row] of Object.entries(updates[name])){
@@ -342,17 +348,17 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
     };
   }
   async function acknowledge(authors,proofs,feedScope=null){
-    const version=backgroundRevision,auth=generation();
+    const notices=updates,auth=generation();
     const entries=Object.entries(authors);
     if(!entries.length)return;
     const clearRevision=await readCacheRevision();
     for(let offset=0;offset<entries.length;offset+=250){
       const part=Object.fromEntries(entries.slice(offset,offset+250));
-      if(version!==backgroundRevision || auth!==generation())return;
+      if(notices!==updates || auth!==generation())return;
       const receipt=feedScope?{feedScope}:{proofs:Object.fromEntries(Object.keys(part).map(id=>[id,proofs[id]]))};
       const saved=await request('/api/account/seen',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({authors:part,...receipt,authorizationGeneration:auth,clearRevision})});
-      if(version!==backgroundRevision || auth!==generation())return;
+      if(notices!==updates || auth!==generation())return;
       const accepted=new Map(Object.entries(saved.accepted || {}));
       if(!accepted.size)continue;
       if(feedScope){
@@ -421,7 +427,10 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
     header.innerHTML=p?.connected?`${p.background?`<img class="account-cover" data-gallery-src="${esc(p.background)}" data-preview-artwork="cover:${esc(p.uid)}" alt="">`:""}<div class="account-identity">${p.avatar?`<img class="account-avatar" data-gallery-src="${esc(p.avatar)}" data-preview-artwork="self:${esc(p.uid)}" alt="${esc(p.name)}">`:'<span class="account-avatar account-avatar-empty" aria-hidden="true">人</span>'}<h2>${esc(p.name)}</h2><p class="account-uid">UID <span>${esc(p.uid)}</span>${p.account?` · ${esc(p.account)}`:""}</p>${p.bio?`<p class="account-bio">${esc(p.bio)}</p>`:""}${p.region?`<p class="account-location">${esc(p.region)}</p>`:""}</div><div class="account-stats"><button type="button" data-shortcut="following"><strong>${p.following ?? "查看"}</strong><span>关注</span></button><button type="button" data-shortcut="followers"><strong class="account-stat-label">查看</strong><span>粉丝</span></button><button type="button" data-shortcut="bookmarks"><strong>${p.publicBookmarks ?? "查看"}</strong><span>公开收藏</span></button></div>`:
       `<div class="account-connect"><span class="account-avatar account-avatar-empty" aria-hidden="true">人</span><h2>${pending?"正在读取账号":"我的 Pixiv 账号"}</h2></div>`;
     avatars.mount(header,"account-self");installImages(header);
-    header.querySelectorAll("[data-shortcut]").forEach(button=>button.onclick=()=>navigate(button.dataset.shortcut));
+    header.querySelectorAll("[data-shortcut]").forEach(button=>{
+      const view=button.dataset.shortcut;
+      button.onclick=()=>view==="bookmarks" ? navigate(view,{scope:"public",tag:""}) : navigate(view);
+    });
     }
     ownPanel.hidden=state.view!=="home" || !p?.connected || !(own?.items?.length || p.workCount>0 || own?.error);
     const ownMessage=root.querySelector("[data-account-own-message]");
@@ -438,7 +447,16 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
     let toolbar="";
     if(state.view==="following" || state.view==="bookmarks"){
       toolbar=`<div class="account-privacy" role="group" aria-label="公开范围"><button type="button" data-scope="public" aria-pressed="${state.scope==="public"}">公开</button><button type="button" data-scope="private" aria-pressed="${state.scope==="private"}">非公开</button></div>`;
-      if(state.view==="bookmarks")toolbar+=`<label class="account-tag-filter">分类<select aria-label="收藏分类"><option value="">全部收藏</option>${(tags?.[state.scope] || []).map(tag=>`<option value="${esc(tag.name)}" ${tag.name===state.tag?"selected":""}>${esc(tag.name)} · ${tag.count}</option>`).join("")}</select></label>`;
+      if(state.view==="bookmarks"){
+        const categories=tags?.[state.scope] || [];
+        const options=categories.map(tag=>`<option value="${esc(tag.name)}" ${tag.name===state.tag?"selected":""}>${esc(tag.name)} · ${tag.count}</option>`);
+        // Removing the last matching work can drop its tag from the catalog.
+        // Keep the active filter selectable until the user leaves it.
+        if(state.tag && !categories.some(tag=>tag.name===state.tag)){
+          options.unshift(`<option value="${esc(state.tag)}" selected>${esc(state.tag)}</option>`);
+        }
+        toolbar+=`<label class="account-tag-filter">分类<select aria-label="收藏分类"><option value="">全部收藏</option>${options.join("")}</select></label>`;
+      }
     }
     if(state.view==="following")toolbar+='<button type="button" class="account-updates-link" data-account-updates>查看新作<span class="update-dot" hidden aria-hidden="true"></span></button>';
     const total=data?.total;
@@ -506,7 +524,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
       renderedGrid=data?.items;gridKey=pageKey();interaction.reset({immediate:true});worksCache.park(grid);
       grid.innerHTML=renderArtworkCards(data?.items || [],{escape:esc,selected});
       if(!pending && !error && !data?.items?.length){
-        const empty = data?.unavailable ? "没有符合条件的收藏" : "暂无收藏";
+        const empty = state.tag ? "当前分类暂无符合条件的收藏，可切换到「全部收藏」" : data?.unavailable ? "没有符合条件的收藏" : "暂无收藏";
         grid.innerHTML=`<p class="account-empty">${empty}</p>`;
       }
       worksCache.mount(grid,"account-works");installImages(grid);attachUgoira(grid);interaction.mount(data?.items || []);

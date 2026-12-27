@@ -338,6 +338,7 @@ class DownloadRequests:
     def _reconcile_task(self, task: dict, workspace: WorkspaceStore, auth_scope: str,
                         scope: str, output_root: Path) -> Response:
         updated = {**task, "remainingChunks": [], "chunkPolicy": "animation-artwork-v1"}
+        confirmed = []
         basket = {row["id"]: row["item"] for row in workspace.load(scope)["basket"]}
         for chunk in task["remainingChunks"]:
             single = task["kind"] == "single"
@@ -349,6 +350,7 @@ class DownloadRequests:
                 return {"pending": True, "requestId": chunk["requestId"]}, 202
             if status == 200:
                 result = queued_download_result(result, chunk["pageCount"])
+                confirmed.append(chunk)
                 updated["completedBatches"] += 1
                 updated["savedCount"] += result["pages"]
                 updated["fileCount"] += len(result.get("saved", []))
@@ -378,7 +380,7 @@ class DownloadRequests:
                                                    for groups in pieces)
         updated["totalBatches"] = updated["completedBatches"] + len(updated["remainingChunks"])
         if updated["remainingChunks"]:
-            updated = workspace.save_task(updated, scope, expected=task, migrating=True)
+            updated = workspace.save_task(updated, scope, expected=task, migrating=True, confirmed_chunks=confirmed)
         else:
             workspace.delete_task(task["id"], scope, revision=task.get("revision", 0))
         return {"task": updated}, 200

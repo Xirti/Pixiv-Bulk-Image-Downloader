@@ -4830,8 +4830,7 @@ class Handler(SimpleHTTPRequestHandler):
     def _post_delete_task(self, data: dict):
         try:
             scope = data["scope"]
-            task = WORKSPACE_STORE.get_task(data.get("id"), scope)
-            deleted = WORKSPACE_STORE.delete_task(data.get("id"), scope, revision=data.get("revision"))
+            deleted, request_id = WORKSPACE_STORE.remove_task(data.get("id"), scope, revision=data.get("revision"))
         except TaskConflictError as exc:
             return self.send_json({"error": str(exc), "taskConflict": True}, 409)
         except ValueError:
@@ -4839,10 +4838,11 @@ class Handler(SimpleHTTPRequestHandler):
         except (OSError, sqlite3.Error):
             return self.send_json({"error": "无法移除任务"}, 500)
         payload = {"ok": True, "deleted": deleted}
-        if deleted and task:
-            DOWNLOAD_AHEAD.clear(queue=task["id"])
+        if deleted:
+            DOWNLOAD_AHEAD.clear(queue=data["id"])
+        if request_id is not None:
             try:
-                DOWNLOAD_REQUESTS.cancel(task["remainingChunks"][0]["requestId"], scope)
+                DOWNLOAD_REQUESTS.cancel(request_id, scope)
             except OSError:
                 HTTP_LOG.warning("Task removed; active download cancellation failed")
                 payload["pauseWarning"] = "任务已移除，请在下载窗口暂停正在运行的批次"

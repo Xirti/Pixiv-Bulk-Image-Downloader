@@ -168,7 +168,16 @@ function createDownloadHistoryView({ fetchJson, showDialog }) {
     }
   };
   return {
-    open: () => load(),
+    snapshot: () => ({page, query}),
+    open(snapshot) {
+      if (snapshot) {
+        if (query !== snapshot.query) selected.clear();
+        query = snapshot.query;
+        page = snapshot.page;
+        get("historyQuery").value = query;
+      }
+      return load();
+    },
     close: () => { generation += 1; controller?.abort(); controller = null; selected.clear(); loading = false; },
     refresh: () => { if (!get("historyPage").hidden) return load(); },
   };

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 import sqlite3
 import threading
+from collections.abc import Sequence
 from contextlib import contextmanager, closing
 from pathlib import Path
 from download_plan import DOWNLOAD_CHUNK_ARTWORKS, DOWNLOAD_CHUNK_PAGES, normalize_download_options
@@ -18,6 +20,7 @@ class TaskConflictError(ValueError):
 
 
 BASKET_RECEIPT_REVISIONS = 1024
+TASK_LIMIT = 20
 
 
 class BasketRevisionConflict(ValueError):
@@ -37,7 +40,7 @@ def account_scope(identity: str) -> str:
 
 class TaskCapacityError(ValueError):
     def __init__(self, own_count: int, other_count: int):
-        super().__init__("未完成任务已满（最多 20 项）")
+        super().__init__(f"未完成任务已满（最多 {TASK_LIMIT} 项）")
         self.own_count = own_count
         self.other_count = other_count
 
@@ -58,6 +61,14 @@ def _request_id(value) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,96}", value):
         raise ValueError("invalid task ID")
     return value
+
+
+def _task_header(task_id: str, raw: str) -> dict:
+    header = json.loads(raw)
+    if not isinstance(header, dict) or header.get("id") != task_id:
+        raise ValueError("invalid stored task identity")
+    _integer(header.get("revision", 0), 0, 2147483647)
+    return header
 
 
 def _context(value) -> dict:
@@ -90,6 +101,50 @@ def _options(value, *, single=False) -> dict:
     return result
 
 
+def _normalize_chunk(raw) -> dict:
+    if (not isinstance(raw, dict) or not isinstance(raw.get("groups"), list)
+            or not 1 <= len(raw["groups"]) <= DOWNLOAD_CHUNK_ARTWORKS):
+        raise ValueError("invalid queue groups")
+    groups = [{"id": _id(group.get("id")), "pages": _pages(group.get("pages"), DOWNLOAD_CHUNK_PAGES)}
+              for group in raw["groups"] if isinstance(group, dict)]
+    count = sum(len(group["pages"]) for group in groups)
+    if len(groups) != len(raw["groups"]) or not 1 <= count <= DOWNLOAD_CHUNK_PAGES:
+        raise ValueError("invalid queue size")
+    return {"groups": groups, "pageCount": count, "requestId": _request_id(raw.get("requestId")),
+            "context": _context(raw.get("context"))}
+
+
+def _check_selection(key: str, task: dict, completed_chunks=()) -> None:
+    """A batch can remove only pages belonging to its original selection."""
+    if not isinstance(key, str) or len(key) > 100000:
+        raise ValueError("invalid progress identity")
+    groups = json.loads(key)
+    if not isinstance(groups, list) or len(groups) > 1000:
+        raise ValueError("invalid progress identity")
+    selected = set()
+    for group in groups:
+        if not isinstance(group, dict) or set(group) != {"id", "pages"}:
+            raise ValueError("invalid progress identity")
+        artwork = _id(group["id"])
+        selected.update((artwork, page) for page in _pages(group["pages"]))
+    chunks = task["remainingChunks"]
+    saved = task["savedCount"]
+    expected_pages = saved + sum(chunk["pageCount"] for chunk in chunks)
+    if saved < task["completedBatches"] or len(selected) != expected_pages or expected_pages > 1000:
+        raise ValueError("selection size does not match the queued pages")
+    # Incoming edits carry only the remaining batches. On disk, every saved
+    # page must also be accounted for by a retained receipt or checkpoint.
+    for chunk in (*completed_chunks, *chunks):
+        for group in chunk["groups"]:
+            for page in group["pages"]:
+                identity = (group["id"], page)
+                if identity not in selected:
+                    raise ValueError("selection does not match the queued pages")
+                selected.remove(identity)
+    if len(completed_chunks) == task["completedBatches"] and selected:
+        raise ValueError("selection includes pages outside the original batches")
+
+
 def normalize_task(value: dict) -> dict:
     if not isinstance(value, dict) or value.get("kind") not in ("single", "batch"):
         raise ValueError("invalid queue task")
@@ -107,26 +162,15 @@ def normalize_task(value: dict) -> dict:
     raw_chunks = value.get("remainingChunks")
     if not isinstance(raw_chunks, list) or not 1 <= len(raw_chunks) <= 1000:
         raise ValueError("invalid queue chunks")
-    chunks, total_pages, request_ids = [], 0, set()
-    for raw in raw_chunks:
-        if (not isinstance(raw, dict) or not isinstance(raw.get("groups"), list)
-                or not 1 <= len(raw["groups"]) <= DOWNLOAD_CHUNK_ARTWORKS):
-            raise ValueError("invalid queue groups")
-        groups = [{"id": _id(group.get("id")), "pages": _pages(group.get("pages"), DOWNLOAD_CHUNK_PAGES)}
-                  for group in raw["groups"] if isinstance(group, dict)]
-        count = sum(len(group["pages"]) for group in groups)
-        if len(groups) != len(raw["groups"]) or not 1 <= count <= DOWNLOAD_CHUNK_PAGES:
-            raise ValueError("invalid queue size")
-        if kind == "single" and (len(groups) != 1 or groups[0]["id"] != options["body"]["id"]):
-            raise ValueError("invalid single queue groups")
-        request_id = _request_id(raw.get("requestId"))
-        if request_id in request_ids:
-            raise ValueError("duplicate chunk ID")
-        request_ids.add(request_id)
-        chunks.append({"groups": groups, "pageCount": count, "requestId": request_id,
-                       "context": _context(raw.get("context"))})
-        total_pages += count
-    if total_pages > 1000:
+    chunks = [_normalize_chunk(raw) for raw in raw_chunks]
+    if kind == "single":
+        for chunk in chunks:
+            groups = chunk["groups"]
+            if len(groups) != 1 or groups[0]["id"] != options["body"]["id"]:
+                raise ValueError("invalid single queue groups")
+    if len({chunk["requestId"] for chunk in chunks}) != len(chunks):
+        raise ValueError("duplicate chunk ID")
+    if sum(chunk["pageCount"] for chunk in chunks) > 1000:
         raise ValueError("queue exceeds 1000 pages")
     completed = _integer(value.get("completedBatches", 0), 0, 1000)
     total = _integer(value.get("totalBatches"), 1, 1000)
@@ -138,15 +182,7 @@ def normalize_task(value: dict) -> dict:
                 or not isinstance(failure["code"], str) or not re.fullmatch(r"[a-z_]{1,40}", failure["code"])):
             raise ValueError("invalid conversion failure")
         failure = {"artworkId": _id(failure["artworkId"]), "code": failure["code"]}
-    selection_key=value.get("selectionKey")
-    if selection_key is not None:
-        if not isinstance(selection_key,str) or len(selection_key)>100000:raise ValueError("invalid progress identity")
-        groups=json.loads(selection_key)
-        if not isinstance(groups,list) or len(groups)>1000:raise ValueError("invalid progress identity")
-        for group in groups:
-            if not isinstance(group,dict) or set(group)!={"id","pages"}:raise ValueError("invalid progress identity")
-            _id(group["id"]);_pages(group["pages"])
-    return {**({"selectionKey":selection_key} if selection_key is not None else {}),**({"conversionFailure": failure} if failure is not None else {}),
+    task = {**({"conversionFailure": failure} if failure is not None else {}),
             **({"chunkPolicy": policy} if policy is not None else {}),
             "id": _request_id(value.get("id")), "kind": kind, "taskOptions": options,
             "revision": _integer(value.get("revision", 0), 0, 2147483647),
@@ -155,6 +191,10 @@ def normalize_task(value: dict) -> dict:
             "fileCount": _integer(value.get("fileCount", 0), 0, 2000),
             "skippedCount": _integer(value.get("skippedCount", 0), 0, 1000),
             "firstSaved": str(value.get("firstSaved") or "")[:32768], "status": "paused"}
+    if value.get("selectionKey") is not None:
+        _check_selection(value["selectionKey"], task)
+        task["selectionKey"] = value["selectionKey"]
+    return task
 
 
 def _check_task_edit(stored: dict, task: dict, *, adjusting: bool) -> None:
@@ -248,6 +288,7 @@ class WorkspaceStore:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._verified_selections: dict[str, bytes] = {}
 
     @contextmanager
     def _connection(self):
@@ -427,7 +468,16 @@ class WorkspaceStore:
                     result["basket"] = _visible_basket(json.loads(row[1]), scope, checks)
                     if checks:
                         result["basketPageChecks"] = checks
-                result["tasks"] = [self._expand_task(connection,json.loads(row[0])) for row in connection.execute("SELECT payload FROM tasks WHERE scope=? ORDER BY rowid", (scope,))]
+                for task_id, raw in connection.execute("SELECT id,payload FROM tasks WHERE scope=? ORDER BY rowid", (scope,)):
+                    header = _task_header(_request_id(task_id), raw)
+                    try:
+                        result["tasks"].append(self._expand_task(connection, header))
+                    except (ValueError, RecursionError) as error:
+                        # Only an identifiable, versioned task can be offered for removal.
+                        # Never expose a partial queue to a caller that could resume it.
+                        unavailable = {"id": task_id, "revision": header.get("revision", 0)}
+                        result.setdefault("unavailableTasks", []).append(unavailable)
+                        logging.getLogger(__name__).warning("Cannot resume download %s: %s", task_id, error)
                 result["recent"] = self._visible_recent(self._read_recent(connection), scope)
         return result
 
@@ -643,10 +693,12 @@ class WorkspaceStore:
                 yield [row[0] for row in rows]
 
     def save_task(self, value: dict, scope: str, *, expected: dict | None = None,
-                  require_existing: bool = False, migrating: bool = False) -> dict:
+                  require_existing: bool = False, migrating: bool = False,
+                  confirmed_chunks: Sequence[dict] = ()) -> dict:
         task = normalize_task(value)
         previous = normalize_task(expected) if expected is not None else None
         task_id = task["id"]
+        cursor = 0
         with self._write(scope) as connection:
             old = connection.execute("SELECT scope,payload FROM tasks WHERE id=?", (task_id,)).fetchone()
             if connection.execute("SELECT 1 FROM task_removals WHERE id=?", (task_id,)).fetchone():
@@ -654,7 +706,10 @@ class WorkspaceStore:
             if old:
                 if old[0] != scope:
                     raise ValueError("task belongs to another account")
-                stored = self._expand_task(connection, json.loads(old[1]))
+                header = _task_header(task_id, old[1])
+                if task.get("selectionKey"):
+                    cursor = header.get("_cursor", 0)
+                stored = self._expand_task(connection, header)
                 # Exact replays after a lost reply are harmless, even when the
                 # request still carries the previous revision.
                 if stored["revision"] and {**task, "revision": stored["revision"]} == stored:
@@ -665,43 +720,93 @@ class WorkspaceStore:
                     # Only server-side receipt reconciliation may re-plan an old queue.
                     if previous is None or stored.get("chunkPolicy") or not task.get("chunkPolicy"):
                         raise TaskConflictError("任务分批方式已更新，请重新读取任务")
+                    if task.get("selectionKey") and len(confirmed_chunks) != task["completedBatches"] - stored["completedBatches"]:
+                        raise ValueError("migration receipts do not match progress")
                 else:
                     _check_task_edit(stored, task, adjusting=previous is not None)
             else:
                 if require_existing or task["revision"] or previous is not None or migrating:
                     raise TaskConflictError("任务已移除，请重新读取任务")
+                if task.get("selectionKey") and task["completedBatches"]:
+                    raise ValueError("a new selection must include all batches")
                 total, own = connection.execute(
                     "SELECT COUNT(*),COALESCE(SUM(scope=?),0) FROM tasks", (scope,),
                 ).fetchone()
-                if total >= 20:
+                if total >= TASK_LIMIT:
                     raise TaskCapacityError(own, total - own)
             task["revision"] += 1
-            connection.execute("DELETE FROM task_chunks WHERE task_id=?", (task_id,))
+            # Keep the already confirmed prefix on retries. A migration can
+            # also discover completed batches while reconciling old receipts.
+            connection.execute("DELETE FROM task_chunks WHERE task_id=? AND ordinal>=?", (task_id, cursor))
+            confirmed = confirmed_chunks if migrating and task.get("selectionKey") else ()
             connection.executemany(
                 "INSERT INTO task_chunks VALUES (?,?,?)",
                 ((task_id, i, json.dumps(chunk, ensure_ascii=False))
-                 for i, chunk in enumerate(task["remainingChunks"])),
+                 for i, chunk in enumerate((*confirmed, *task["remainingChunks"]), start=cursor)),
             )
             compact = {k: v for k, v in task.items() if k != "remainingChunks"}
-            compact["_cursor"] = 0
+            compact["_cursor"] = cursor + len(confirmed)
             connection.execute("INSERT OR REPLACE INTO tasks VALUES (?,?,?)",
                                (task_id, scope, json.dumps(compact, ensure_ascii=False)))
         return task
 
     def _expand_task(self, connection, task, *, head=None):
+        completed = []
         if "_cursor" in task:
-            cursor = task.pop("_cursor")
+            cursor = _integer(task.pop("_cursor"), 0, 1000)
             task.pop("_lastRequest", None)
+            # Queue admission and prefetch still read just the requested head.
+            start = 0 if head is None and task.get("selectionKey") else cursor
             rows = connection.execute(
-                "SELECT payload FROM task_chunks WHERE task_id=? AND ordinal>=? ORDER BY ordinal LIMIT ?",
-                (task["id"], cursor, head if head is not None else -1),
+                "SELECT ordinal,payload FROM task_chunks WHERE task_id=? AND ordinal>=? ORDER BY ordinal LIMIT ?",
+                (task["id"], start, head if head is not None else -1),
             )
-            task["remainingChunks"] = [json.loads(row[0]) for row in rows]
+            remaining = []
+            for ordinal, payload in rows:
+                if ordinal < cursor:
+                    completed.append(payload)
+                    continue
+                if ordinal != cursor + len(remaining):
+                    raise TaskConflictError("下载分批记录缺失，请重新读取任务")
+                chunk = json.loads(payload)
+                remaining.append(_normalize_chunk(chunk) if head is not None else chunk)
+            task["remainingChunks"] = remaining
             if head is not None:
-                if not task["remainingChunks"]:
+                if not remaining:
                     raise TaskConflictError("下载分批记录缺失，请重新读取任务")
                 return task
-        return normalize_task(task)
+        selection_key = task.pop("selectionKey", None)
+        task = normalize_task(task)
+        if selection_key is not None:
+            try:
+                # Older edits could compact the confirmed prefix. Its count
+                # cannot prove which pages the download actually handled.
+                if len(completed) != task["completedBatches"]:
+                    raise ValueError("missing completed chunk")
+                self._verify_selection(selection_key, task, completed)
+            except (ValueError, RecursionError) as error:
+                # Lost evidence must not hide the remaining queue or clear the basket.
+                logging.getLogger(__name__).warning("Ignoring inconsistent basket selection for task %s: %s",
+                                                    task["id"], error)
+            else:
+                task["selectionKey"] = selection_key
+        return task
+
+    def _verify_selection(self, key, task, completed):
+        if not completed:
+            _check_selection(key, task)
+            return
+        # Another process may have edited the same revision. Reuse a successful
+        # check only for identical inputs, never by task ID or cursor alone.
+        inputs = [key, task["savedCount"], completed, [chunk["groups"] for chunk in task["remainingChunks"]]]
+        digest = hashlib.sha256(json.dumps(inputs, ensure_ascii=False).encode("utf-8")).digest()
+        if self._verified_selections.get(task["id"]) == digest:
+            return
+        history = [_normalize_chunk(json.loads(raw)) for raw in completed]
+        _check_selection(key, task, history)
+        if task["id"] not in self._verified_selections and len(self._verified_selections) >= TASK_LIMIT:
+            del self._verified_selections[next(iter(self._verified_selections))]
+        self._verified_selections[task["id"]] = digest
 
     def advance_task(self, value: dict, scope: str) -> dict:
         if not isinstance(value, dict) or set(value) != {"id", "revision", "requestId", "progress"}:
@@ -720,7 +825,7 @@ class WorkspaceStore:
             row = connection.execute("SELECT payload FROM tasks WHERE id=? AND scope=?", (task_id, scope)).fetchone()
             if not row:
                 raise TaskConflictError("任务已移除，请重新读取")
-            task = json.loads(row[0])
+            task = _task_header(task_id, row[0])
             if task.get("_lastRequest") == request_id and task["revision"] == revision + 1:
                 if any(task[key] != value for key, value in progress.items()):
                     raise TaskConflictError("上次已保存的下载进度与本次回执不符")
@@ -750,18 +855,33 @@ class WorkspaceStore:
             return {"revision": task["revision"]}
 
     def delete_task(self, task_id: str, scope: str, *, revision: int | None = None) -> bool:
+        deleted, _ = self.remove_task(task_id, scope, revision=revision)
+        return deleted
+
+    def remove_task(self, task_id: str, scope: str, *, revision: int | None = None) -> tuple[bool, str | None]:
+        """Read the cancellation target and remove this revision in one transaction."""
         _request_id(task_id)
         if revision is not None:
             _integer(revision, 0, 2147483647)
         with self._write(scope) as connection:
             row = connection.execute("SELECT payload FROM tasks WHERE id=? AND scope=?", (task_id, scope)).fetchone()
-            if row and revision is not None and json.loads(row[0]).get("revision", 0) != revision:
+            if not row:
+                return False, None
+            header = _task_header(task_id, row[0])
+            if revision is not None and header.get("revision", 0) != revision:
                 raise TaskConflictError("任务已在另一个窗口更新，请重新读取后移除")
-            if row:
-                connection.execute("INSERT OR IGNORE INTO task_removals VALUES (?)", (task_id,))
-                connection.execute("DELETE FROM task_chunks WHERE task_id=?", (task_id,))
-            cursor = connection.execute("DELETE FROM tasks WHERE id=? AND scope=?", (task_id, scope))
-            return cursor.rowcount > 0
+            try:
+                task = self._expand_task(connection, header, head=1)
+                request_id = task["remainingChunks"][0]["requestId"]
+            except (ValueError, RecursionError) as error:
+                # An incomplete head cannot identify an active request to cancel.
+                # Never substitute the next batch for it.
+                logging.getLogger(__name__).warning("Missing head for removed task %s: %s", task_id, error)
+                request_id = None
+            connection.execute("INSERT OR IGNORE INTO task_removals VALUES (?)", (task_id,))
+            connection.execute("DELETE FROM task_chunks WHERE task_id=?", (task_id,))
+            connection.execute("DELETE FROM tasks WHERE id=? AND scope=?", (task_id, scope))
+            return True, request_id
 
     def has_task(self, task_id: str, scope: str) -> bool:
         _request_id(task_id)
@@ -781,4 +901,4 @@ class WorkspaceStore:
                 row = connection.execute("SELECT payload FROM tasks WHERE id=? AND scope=?", (task_id, scope)).fetchone()
                 if not row:
                     return None
-                return self._expand_task(connection, json.loads(row[0]), head=head)
+                return self._expand_task(connection, _task_header(task_id, row[0]), head=head)

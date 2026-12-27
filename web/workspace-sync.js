@@ -314,6 +314,13 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
     get needsRestore() { return needsRestore; },
     get active() { return initialized || loading || needsRestore || scope !== null || edits.size > 0; },
     changed() { if (!applying) { captureEdits(); return scheduleSave(); } return tail; },
+    finishBatch(shouldClear, removeDownloaded) {
+      // Enter the save queue before the setting resolves. Closing the window
+      // must also wait for the save scheduled by the resulting selection edit.
+      return enqueue(async token => {
+        if (await shouldClear && token === epoch) removeDownloaded();
+      });
+    },
     pageCheck: id => pageChecks.get(String(id)),
     confirmPages(id, check, pages) {
       return enqueue(async token => {

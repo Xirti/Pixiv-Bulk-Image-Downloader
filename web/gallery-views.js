@@ -17,6 +17,16 @@ globalThis.createGalleryViews = function (authorization) {
     return pending.has(key) ? null : popular.get(key);
   }
 
+  // A detached request can outlive the cards in history. Only the same
+  // committed page can supply its rollback data, never a newer search.
+  function matchingPage(source) {
+    if (!source.ready || !source.snapshot) return null;
+    const saved = get(key(source.query, source.filters), source.filters.order);
+    if (!saved || saved.source.snapshot !== source.snapshot || saved.source.page !== source.page
+        || saved.source.loadedAt !== source.loadedAt) return null;
+    return saved;
+  }
+
   function invalidate(key) {
     popular.delete(key);
     pending.set(key, {index: "", refresh: true});
@@ -37,18 +47,11 @@ globalThis.createGalleryViews = function (authorization) {
 
   function switchOrder(key, view, order) {
     if (order === "default") {
-      popular.set(key, view);
+      remember(key, view);
     } else if (view.source.filters.order !== "popular") {
       view.artist.sort = "default";
       view.artist.sortMessage = "";
-      defaults.set(key, view);
-      // Switching from a restored history entry can add a ninth default.
-      if (defaults.size > 8) {
-        const oldest = defaults.keys().next().value;
-        defaults.delete(oldest);
-        popular.delete(oldest);
-        pending.delete(oldest);
-      }
+      remember(key, view);
     }
     return get(key, order);
   }
@@ -81,7 +84,7 @@ globalThis.createGalleryViews = function (authorization) {
     clearPopularity();
   }
 
-  return {key, get, remember, switchOrder, acceptDefault, beginPopularity, invalidate, clearPopularity, clear};
+  return {key, get, matchingPage, remember, switchOrder, acceptDefault, beginPopularity, invalidate, clearPopularity, clear};
 };
 
 // Current, interrupted and historical pages each contain a separate source.
@@ -144,11 +147,11 @@ globalThis.createGalleryEntry = function (views, loads) {
     if (!intent || intent.stopped) return null;
     const {running, saved} = lookup(intent);
     if (running || (kind === "uid" && saved?.source.linked)) return "artist";
-    return automatic ? "automatic" : null;
+    return automatic || intent.waitingForDownload ? "automatic" : null;
   }
 
   function start(kind, fallback, refresh) {
-    if (intent?.stopped) intent = {...intent, stopped: false};
+    if (intent?.stopped || intent?.waitingForDownload) intent = {...intent, stopped:false, waitingForDownload:false};
     const target = intent || fallback;
     const {loadKey, saved} = lookup(target);
     if (!refresh && saved) {
@@ -166,6 +169,14 @@ globalThis.createGalleryEntry = function (views, loads) {
     get order() { return draft; },
     get preferenceKind() { return preferenceKind; },
     get stopping() { return stopping; },
+    updatePendingFilters(filters) {
+      if (!intent || intent.stopped || lookup(intent).running) return false;
+      intent = {...intent, filters};
+      return true;
+    },
+    waitForDownload() {
+      if (intent) intent = {...intent, waitingForDownload:true, stopped:false};
+    },
     setOrder(order) { draft = order; },
     reading(order, kind = preferenceKind) {
       stopping = false;

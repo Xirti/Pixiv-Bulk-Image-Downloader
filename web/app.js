@@ -1,6 +1,7 @@
 let items = [];
 const ARTWORK_DETAIL_TIMEOUT_MS = 60000;
 const normalDetail = {item: null, context: null, artworkId: null, pageOffset: 0, loadedAt: 0, needsRender: false, controller: null};
+let deferredDetail = null;
 const basketDetail = {...normalDetail, originWorkspace: null};
 let currentPage = 1;
 let pageNumbers = [1];
@@ -50,6 +51,7 @@ let pageRefreshController = null;
 let resultSelectionEnabled = false;
 let detailDownloadProgress = null;
 let batchDownloadProgress = null;
+let batchDraftId = 0;
 let activeWorkspace = null;
 let accountOrigin = false;
 let renderedAuthorWorks = null;
@@ -92,7 +94,6 @@ const searchLifecycle = createSearchLifecycle({
 const detailRefreshes = new Map();
 const detailRefreshAttempts = new Map();
 const staleBasketPreviewIds = new Set();
-const downloadedPages = new Map();
 let basketThumbnailObserver = null;
 let basketCardSizeObserver = null;
 const basketThumbnailControllers = new Set();
@@ -203,6 +204,9 @@ document.documentElement.classList.add("conservative");
 
 const searchInput = $("#tag");
 const searchKind = $("#searchKind");
+// A dropdown choice survives replacing the whole input. A prefix typed in
+// tag mode applies only to that query.
+let chosenSearchKind = "tags";
 const searchPrefixPattern = /^\s*(pid|uid|author)\s*[:：]\s*/i;
 const searchPlaceholders = {
   tags: "标签用 ; 分隔",
@@ -211,9 +215,10 @@ const searchPlaceholders = {
   author: "输入画师名称",
 };
 
-function syncSearchKind() {
+function syncSearchKind(choice = "tags") {
   const match = searchInput.value.match(searchPrefixPattern);
-  const kind = match ? match[1].toLowerCase() : "tags";
+  const kind = match ? match[1].toLowerCase() : choice;
+  chosenSearchKind = kind === choice ? choice : "tags";
   if (searchKind.value !== kind) {
     searchKind.value = kind;
     searchKind.dispatchEvent(new Event("input", {bubbles: true}));
@@ -222,17 +227,23 @@ function syncSearchKind() {
   searchInput.placeholder = searchPlaceholders[kind];
 }
 
+function searchQueryFromForm() {
+  const text = searchInput.value.trim();
+  if (searchKind.value === "tags" || searchPrefixPattern.test(text)) return text;
+  return `${searchKind.value}:${text}`;
+}
+
 searchKind.onchange = () => {
   const match = searchInput.value.match(searchPrefixPattern);
   const text = match ? searchInput.value.slice(match[0].length) : searchInput.value;
   const prefix = searchKind.value === "tags" ? "" : `${searchKind.value}:`;
   searchInput.value = prefix + text;
-  syncSearchKind();
+  syncSearchKind(searchKind.value);
   searchInput.focus();
   searchInput.setSelectionRange(prefix.length, searchInput.value.length);
 };
-searchInput.addEventListener("input", event => { if (!event.isComposing) syncSearchKind(); });
-searchInput.addEventListener("compositionend", syncSearchKind);
+searchInput.addEventListener("input", event => { if (!event.isComposing) syncSearchKind(chosenSearchKind); });
+searchInput.addEventListener("compositionend", () => syncSearchKind(chosenSearchKind));
 syncSearchKind();
 
 function readSearchFilters() {
@@ -290,7 +301,7 @@ function rememberSearch(tag, filters) {
 }
 
 function restoreSearch(row) {
-  if (contextNavigationLocked()) return;
+  if (contextNavigationLocked() || selection.locked) return;
   const filters = row.filters;
   $("#tag").value = row.tag;
   syncSearchKind();
@@ -305,12 +316,31 @@ function restoreSearch(row) {
   $("#searchForm").requestSubmit();
 }
 
+function recentSearchLabel(row, rows) {
+  const same = rows.filter(other => other.tag === row.tag);
+  if (same.length < 2) return row.tag;
+  const filters = row.filters;
+  const differs = key => same.some(other => other.filters[key] !== filters[key]);
+  const parts = [row.tag];
+  if (differs("workType")) parts.push({all:"全部类型", illustration:"插画", manga:"漫画", ugoira:"动图"}[filters.workType]);
+  if (differs("mode")) parts.push({safe:"全年龄", r18:"R-18", r18g:"R-18G", all:"全部范围"}[filters.mode]);
+  if (differs("includeAi")) parts.push(filters.includeAi ? "含 AI" : "不含 AI");
+  if (differs("fuzzy")) parts.push(filters.fuzzy ? "模糊" : "精确");
+  if (differs("startDate") || differs("endDate")) {
+    parts.push(filters.startDate ? [filters.startDate, filters.endDate].join(" 至 ") : "不限时间");
+  }
+  return parts.join(" · ");
+}
+
 function renderRecentSearches() {
   const holder = $("#recentSearches");
   if (!holder) return;
   const rows = readRecentSearches();
   holder.hidden = !rows.length;
-  holder.innerHTML = '<span class="recent-search-heading"><span>最近搜索</span><button type="button" class="recent-search-clear" data-recent-clear title="清空最近搜索" aria-label="清空最近搜索"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg></button></span>' + rows.map((row, index) => `<span class="recent-search-chip"><button type="button" data-recent-search="${index}" title="恢复这次搜索的标签和筛选条件"><span class="recent-search-label">${esc(row.tag)}</span></button><button type="button" class="recent-search-remove" data-recent-remove="${index}" aria-label="删除最近搜索：${esc(row.tag)}" title="删除">×</button></span>`).join("");
+  holder.innerHTML = '<span class="recent-search-heading"><span>最近搜索</span><button type="button" class="recent-search-clear" data-recent-clear title="清空最近搜索" aria-label="清空最近搜索"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg></button></span>' + rows.map((row, index) => {
+    const label = recentSearchLabel(row, rows);
+    return `<span class="recent-search-chip"><button type="button" data-recent-search="${index}" title="${esc(label)}"><span class="recent-search-label">${esc(label)}</span></button><button type="button" class="recent-search-remove" data-recent-remove="${index}" aria-label="删除最近搜索：${esc(label)}" title="删除">×</button></span>`;
+  }).join("");
   async function removeRecent(button, ids, clear) {
     const authorization = lastKnownAuthorizationGeneration;
     button.disabled = true;
@@ -356,11 +386,13 @@ const workspaceSync = createWorkspaceSync({
   },
   applyWorkspace: data => {
     restoreBasketView(data.basket);
-    downloads.restore(data.tasks || []);
+    downloads.restore(data.tasks || [], data.unavailableTasks);
     updateSelectionBar();
     renderPendingTasks();
     if (selectedPageCount() > MAX_SELECTED_PAGES) {
       showTaskDock("采集篮选择已保留", `当前 ${selectedPageCount()} 张，请减少至 ${MAX_SELECTED_PAGES} 张以内再保存或批量下载。`, 8000);
+    } else if (data.unavailableTasks?.length) {
+      showTaskDock("部分任务无法继续", `${data.unavailableTasks.length} 项任务记录不完整，可在下载页查看。已保存的文件不受影响。`, 8000);
     } else if (downloads.pending.length) showTaskDock("有未完成的下载", `${downloads.pending.length} 项任务已暂停，可在下载页继续。`, 8000);
   },
   onStatus: state => {
@@ -371,7 +403,7 @@ const workspaceSync = createWorkspaceSync({
     $("#recentSearchStatus").textContent=state.recentError ? "最近搜索暂未保存" : "";
     $("#recentSearchRetry").disabled=state.loading;
     syncSearchScopedControls();
-    if (!state.loading && detachedSearchKey && activeScrollSurface()===window) resumeDetachedSearch();
+    if (!state.loading) resumeUnlockedSearch();
     if (state.ready && !state.loading) scheduleSearchPrefetch(activeTagQuery, currentPage, activeSearchFilters, searchGeneration);
   },
   onScopeChanged: () => {
@@ -433,14 +465,7 @@ function restoreBasketView(rows) {
   basketDetail.item = latestItem(basketDetail.item);
   const changed = item => item && changedDetailIds.has(String(item.id));
   normalDetail.needsRender ||= Boolean(changed(normalDetail.item));
-  syncResultSelectionControls();
-  const syncPages = (root, item) => {
-    root.querySelectorAll("[data-collection-page]").forEach(box => {
-      box.checked = selection.isPageSelected(item?.id, Number(box.dataset.collectionPage));
-    });
-    if (item) bindCollectionPageInputs(root, item);
-  };
-  syncPages($("#collectionPages"), normalDetail.item);
+  if (normalDetail.item) bindCollectionPageInputs($("#collectionPages"), normalDetail.item);
   if (!basketPageOpen()) {
     if (changed(normalDetail.item)) refreshDetailControls(normalDetail.item, false);
   } else {
@@ -454,7 +479,7 @@ function restoreBasketView(rows) {
     if (basketReturnMode === "picker") openBasketArtworkPicker();
     else {
       if (changed(basketDetail.item)) refreshDetailControls(basketDetail.item, true);
-      else syncPages($("#basketPages"), basketDetail.item);
+      else if (basketDetail.item) bindCollectionPageInputs($("#basketPages"), basketDetail.item);
       if (basketDetail.item && records.has(String(basketDetail.item.id))) {
         basketDetail.context = {...records.get(String(basketDetail.item.id)).context};
       }
@@ -488,6 +513,11 @@ function renderPendingTasks() {
     : `未完成任务 · ${visibleTasks.size} 项`;
   const locked = contextNavigationLocked() || downloads.busy || selection.locked;
   const markup = [...visibleTasks.values()].map(task => {
+    if (task.unavailable) {
+      return `<div class="pending-task"><div><b>任务记录不完整 · ${esc(task.id.slice(-8))}</b>
+        <small>无法继续，请移除后重新发起下载。已保存的文件会保留。</small></div>
+        <button type="button" data-remove-task="${esc(task.id)}" ${locked ? "disabled" : ""}>移除</button></div>`;
+    }
     const options = task.kind === "single" ? task.taskOptions.body : task.taskOptions;
     const title = task.kind === "single" ? `作品 ${options.id}` : "采集篮下载";
     const running = current === task;
@@ -591,8 +621,46 @@ function adjustSavedTask(task) {
 }
 
 function resumeSavedTask(task) {
-  if (!task || contextNavigationLocked() || !workspaceSync.ready) return;
+  if (!task || task.unavailable || contextNavigationLocked() || !workspaceSync.ready) return;
   return runDownload(task, {resume: true});
+}
+
+function namingKey(rule) {
+  return rule ? JSON.stringify([rule.fields, rule.separator, rule.dateFormat, rule.pageWidth]) : "";
+}
+
+// The form can rediscover a queued task whose original preset has since changed.
+// Only the explicit Continue action in the queue always means "use saved settings".
+function submitDownload(task, options) {
+  const saved = task.kind === "single" ? task.taskOptions.body : task.taskOptions;
+  const original = namingKey(saved.namingRule);
+  if (original === namingKey(options.namingRule)) return runDownload(task);
+
+  const modal = document.createElement("dialog");
+  modal.id = "retryNamingDialog";
+  modal.className = "capacity-dialog";
+  modal.innerHTML = '<h2>继续使用原任务的文件名？</h2><p></p><p>续传会保留原来的命名规则。如需使用新规则，请先移除未完成任务，再重新下载。已保存的文件会保留。</p>'
+    + '<div class="dialog-actions"><button type="button" id="retryNamingContinue">按原命名继续</button><button type="button" autofocus>取消</button></div>';
+  const item = task.kind === "single" ? normalDetail.item : undefined;
+  const preview = downloadNaming.preview(saved.namingRule, item, saved.pages?.[0] ?? 0, saved.ugoiraFormat);
+  modal.querySelector("p").textContent = "原任务命名示例　" + preview;
+  modal.querySelector("button[autofocus]").onclick = () => modal.close();
+  modal.addEventListener("close", () => modal.remove(), {once:true});
+  modal.querySelector("#retryNamingContinue").onclick = () => {
+    modal.close();
+    if (!downloads.owns(task) || (task.persisted && downloads.get(task.id) !== task)) {
+      showTaskDock("任务已更新", "请在未完成任务中重新选择。", 4000);
+      return;
+    }
+    const preset = visibleNamingPresets.find(row => namingKey(row.rule) === original);
+    if (preset) {
+      $("#downloadNamingPreset").value = preset.id;
+      updateDownloadNamingPreview();
+    }
+    void runDownload(task);
+  };
+  document.body.append(modal);
+  showAppDialog(modal);
 }
 
 function renderDownloadStatus() {
@@ -633,16 +701,27 @@ async function runDownload(task, {resume = false} = {}) {
       showTaskDock(title, progress, 0);
     });
     if (!downloads.owns(task)) return;
-    if (task.kind === "batch" && task.selectionKey && cloudControls.preferencesLoaded
-        && cloudControls.getPreferences().clearBasketAfterDownload) {
-      clearCompletedBatch(task.selectionKey);
+    let basketWarning = "";
+    if (task.kind === "batch" && task.selectionKey) {
+      // A second window may have opted out during the transfer. Failure to
+      // confirm a preference must not turn published files into a failed job.
+      const shouldClear = cloudControls.shouldClearBasket().catch(error => {
+        console.warn("Could not confirm basket preference", error);
+        basketWarning = "；未能确认清空设置，已保留采集篮";
+        return false;
+      });
+      await workspaceSync.finishBatch(shouldClear, () => {
+        if (downloads.owns(task)) clearCompletedBatch(task.selectionKey);
+      });
+      if (!downloads.owns(task)) return;
+    } else if (task.kind === "batch" && cloudControls.getPreferences().clearBasketAfterDownload) {
+      basketWarning = "；无法核对原任务的全部选页，已保留采集篮";
     }
     updateDetailDownloadProgress(task, "success");
-    void refreshDownloadedIndicators();
     const saved = savedDownloadPages(task);
     const summary = resume ? `任务完成，已保存 ${saved} 页`
       : single ? `已保存 ${saved} 页，${task.fileCount} 个文件` : `已保存 ${saved} 张图片`;
-    const warnings = downloadCompletionWarnings(task);
+    const warnings = downloadCompletionWarnings(task) + basketWarning;
     status.textContent = summary + (single && task.firstSaved ? `：${task.firstSaved}` : "") + warnings;
     showTaskDock(resume ? "下载完成" : single ? "保存完成" : "批量下载完成", summary + warnings, task.historyWarning ? 8000 : 3200);
   } catch (error) {
@@ -878,7 +957,6 @@ function refreshDetailControls(item, inBasket = basketPageOpen(), {sync = true} 
   if (!$("#allViewer").hidden) renderViewerWindow(item);
   if (normalDetail.item) $("#download").textContent = downloadButtonLabel(normalDetail.item);
   updateSelectionBar();
-  syncResultSelectionControls();
   if(sync)syncPreviewResources();
 }
 
@@ -1033,6 +1111,7 @@ function syncSearchScopedControls() {
 }
 
 function clearDetail(message = "选择一件作品查看详情") {
+  deferredDetail = null;
   normalDetail.controller?.abort();
   normalDetail.controller = null;
   closeBasketPage();
@@ -1164,6 +1243,15 @@ function handleAuthorizationLoss(reason = "Pixiv 已断开") {
 }
 
 function updateSelectionBar() {
+  // An auto-cleared result belongs to the empty basket immediately after this task.
+  if (batchDownloadProgress?.cleared && selection.size) {
+    batchDownloadProgress = null;
+    batchDraftId++;
+    if (document.body.classList.contains("batch-mode")) applyDownloadDefaults();
+  }
+  // Sidebar navigation reuses mounted cards and detail pages, including hidden ones.
+  syncResultSelectionControls();
+  $("#pageSelectionStatus").textContent = "";
   const count = selection.size;
   const pages = selectedPageCount();
   $("#selectionBar").hidden = items.length === 0 && count === 0;
@@ -1221,10 +1309,6 @@ function clearCompletedBatch(selectionKey) {
     batchCandidateContextByArtwork.delete(id);
     batchCandidateResultPageByArtwork.delete(id);
   }
-  syncResultSelectionControls();
-  $("#collectionPages").querySelectorAll("[data-collection-page]").forEach(box => {
-    box.checked = selection.isPageSelected(normalDetail.item?.id, Number(box.dataset.collectionPage));
-  });
   if (basketPageOpen()) openBasketArtworkPicker();
   updateSelectionBar();
 }
@@ -1253,8 +1337,8 @@ function selectAllCurrentPage() {
     reportSelectionRejection(result);
     return false;
   }
+  updateSelectionBar();
   $("#pageSelectionStatus").textContent = `已全选当前页 ${items.length} 个作品及其全部图片`;
-  render();
   return true;
 }
 
@@ -1262,12 +1346,11 @@ function clearAllCurrentPage() {
   if (selection.locked || searchPending || !resultSelectionEnabled) return;
   clearSelection(items.map(item => item.id));
   $("#pageSelectionStatus").textContent = "已取消当前页全部选择";
-  render();
 }
 
 async function search(tag, page = 1, filters = readSearchFilters(), snapshotId = null, {artistLoad=null,manualRefresh=false,continuePage=false,returnTarget=undefined,order=filters.order || "default",preferenceKind=null,recordRecent=page===1 && !snapshotId && !manualRefresh}={}) {
-  cancelGalleryPopularity();
   if (selection.locked || workspaceSync.loading || (pageRefreshPending && !manualRefresh)) return;
+  cancelGalleryPopularity();
   detachedSearchKey = null;
   checkpointNavigation();
   const previousReturns={...contextReturns};
@@ -1275,8 +1358,6 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
   const prepared=preparedKey?searchPageCache.promote(preparedKey):null;
   ugoiraPreview.stop();
   const previousView = searchLifecycle.active?.previous || {
-    count: $("#count").textContent,
-    hadCommittedResults: resultSelectionEnabled,
     artist: artistPage.snapshot(),
     contextReturns:previousReturns,
     source:captureSearchState(),
@@ -1307,13 +1388,14 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
   let resultTag=cleanTag,resultContext=requestedContext;
   galleryEntry.reading(order, preferenceKind || requestedContext.kind);
   if(order==="popular")requestedFilters.order="popular";
-  const keepGrid = previousView.hadCommittedResults && cleanTag === activeTagQuery
+  const keepGrid = previousView.source.ready && cleanTag === activeTagQuery
     && JSON.stringify(requestedFilters) === JSON.stringify(activeSearchFilters);
   task.page = keepGrid ? page : null;
   let committed = false;
 
   searchPending = true;
   $("#searchFailure").replaceChildren();
+  $("#pageSelectionStatus").textContent = "";
   resultSelectionEnabled = false;
   searchButton.disabled = true;
   searchButton.textContent = "正在寻找…";
@@ -1431,22 +1513,14 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
     render();
     renderPagination();
     clearDetail();
-    void refreshDownloadedIndicators();
     committed = true;
   } catch (error) {
     if (task === searchLifecycle.active) task.page = null;
     if (task.signal.aborted) {
       if (task === searchLifecycle.active) {
-        artistPage.restore(previousView.artist);
-        contextReturns={...previousView.contextReturns};
         restoreInterruptedSearch(previousView);
-        if (previousView.hadCommittedResults) {
-          render();
-          renderPagination();
-          $("#count").textContent = previousView.count;
-        } else {
+        if (!previousView.source.ready) {
           grid.innerHTML = '<div class="empty-state"><b>搜索已取消</b><p>调整条件后可以重新开始寻找。</p></div>';
-          $("#pagination").innerHTML = "";
           $("#count").textContent = "搜索已取消";
         }
       }
@@ -1454,7 +1528,7 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
     }
     if (task !== searchLifecycle.active) return;
     const retry=!load.intent.direct?()=>startGalleryLoad({refresh:manualRefresh}):()=>search(cleanTag,page,requestedFilters,requestedSnapshotId,{manualRefresh,continuePage,returnTarget,order,preferenceKind,recordRecent});
-    if(previousView.hadCommittedResults || previousView.artist.kind==="candidates"){
+    if(previousView.source.ready || previousView.artist.kind==="candidates"){
       contextReturns={...previousView.contextReturns};
       artistPage.restore(previousView.artist);
       restoreResultPage(previousView.source);
@@ -1507,6 +1581,11 @@ function syncResultSelectionControls() {
     const item = items[Number(box.dataset.select)];
     box.checked = Boolean(item && selection.has(item.id));
   });
+  for (const [root, detail] of [[$("#collectionPages"), normalDetail], [$("#basketPages"), basketDetail]]) {
+    root.querySelectorAll("[data-collection-page]").forEach(box => {
+      box.checked = selection.isPageSelected(detail.item?.id, Number(box.dataset.collectionPage));
+    });
+  }
 }
 
 function reconcileSelectedArtworkPreviews(freshItems) {
@@ -1645,6 +1724,9 @@ mokuTheme.bindSave(async themeMode => {
 }, error => showTaskDock("界面主题", error.message, 4500));
 configureDownloadNaming();
 $("#downloadNamingPreset").onchange=updateDownloadNamingPreview;
+for (const id of ["saveRoot","quality","format","downloadNamingPreset","createFolder","groupArtworks","skipExisting"]) {
+  $("#" + id).addEventListener(id === "saveRoot" ? "input" : "change", renderDetailDownloadProgress);
+}
 pixivDisplayView=createPixivDisplaySettings({root:$("[data-pixiv-display]"),request:requestAccount,
   session:()=>({logged:lastKnownLoggedIn===true,method:loginMethod,generation:lastKnownAuthorizationGeneration,browsingGeneration:lastKnownBrowsingGeneration}),
   reconcile:async result=>{
@@ -1679,6 +1761,14 @@ const artistPage = createArtistPage({
 
 const galleryViews = createGalleryViews(() => lastKnownAuthorizationGeneration);
 const galleryEntry = createGalleryEntry(galleryViews, artistLoads);
+// Only an unstarted link for this exact query follows edits on the home form.
+$("#searchForm").addEventListener("change", event => {
+  if (searchPending || resultSelectionEnabled || !galleryEntry.intent || searchQueryFromForm() !== activeTagQuery) return;
+  if (!["safety","workType","includeAi","fuzzySearch","datePreset","startDate","endDate"].includes(event.target.id)) return;
+  if (!event.currentTarget.checkValidity()) return;
+  const filters = readSearchFilters();
+  if (galleryEntry.updatePendingFilters(filters)) activeSearchFilters = filters;
+});
 $("#homeSortControl").innerHTML=popularitySortMarkup("data-home-sort");
 $("#homeSortControl").dataset.ready="1";
 $("#homeSortControl").querySelector("[data-home-sort]").onclick=()=>{
@@ -1701,7 +1791,8 @@ function galleryLoadComplete(){
 function syncSearchSortControl(message){
   const root=$("#searchSortControl");
   if(root.dataset.ready!=="1")return;
-  root.hidden=activeSearchContext.kind==="uid" || (!resultSelectionEnabled && !galleryEntry.intent && !searchPending) || searchSurface!=="gallery";
+  // Home and results share one scroll surface. Sorting belongs to the result list.
+  root.hidden=activeSearchContext.kind==="uid" || (!resultSelectionEnabled && !galleryEntry.intent && !searchPending);
   const order=galleryEntry.order;
   setPopularitySort(root,order);
   const busy=galleryEntry.linked && !galleryEntry.stopping && Boolean(searchPending || searchLifecycle.sorting);
@@ -1742,10 +1833,7 @@ function clearAccountViews(){
   galleryViews.clearPopularity();
 
   const previous=searchLifecycle.active?.previous;
-  if(previous && invalidateSortedSource(previous.source)){
-    previous.hadCommittedResults=false;
-    previous.count=previous.source.count;
-  }
+  if(previous)invalidateSortedSource(previous.source);
   const current=captureSearchState();
   if(invalidateSortedSource(current))restoreResultPage(current);
   pageHistory?.invalidateCachedViews(state=>invalidateSortedSource(state.source));
@@ -1788,9 +1876,10 @@ async function changeGallerySort(order){
 }
 function restoreSortedView(saved){
   preserveViewport(window,()=>{artistPage.restore(saved.artist);restoreResultPage(saved.source);});
-  void refreshDownloadedIndicators();
 }
 async function loadGalleryPopularity(page,{artistLoad=null,refresh=false,signal=null,restoring=false,throwOnFailure=false}={}){
+  // A standalone sort must not replace the child sort of a live search.
+  if (searchPending && !signal) return false;
   cancelGalleryPopularity();cancelSearchPrefetch();
   $("#searchFailure").replaceChildren();
   const load=restoring ? null : artistLoad || artistLoads.acquire(nextSearchRequestId(), {
@@ -1842,7 +1931,9 @@ async function loadGalleryPopularity(page,{artistLoad=null,refresh=false,signal=
     searchLoadedAt=Date.now();reconcileSelectedArtworkPreviews(items);
     $("#count").textContent=`${result.total} 件`;
     render();renderPagination();setGallerySort("popular",`${author?"全部可见作品":"本次搜索候选池"} · ${result.total} 件`);
-    void refreshDownloadedIndicators();if(!searchPending && !restoring)rememberGalleryView();queueNavigationRecord();return true;
+    if(!searchPending && !restoring)rememberGalleryView();
+    queueNavigationRecord();
+    return true;
   }catch(error){
     if(throwOnFailure)throw error;
     if(!task.signal.aborted && task.isCurrent()){
@@ -1892,7 +1983,16 @@ async function startGalleryLoad({restoring=false,refresh=false}={}){
     if (!searchPending) renderPagination();
     syncSearchSortControl();return;
   }
-  if((contextNavigationLocked() && !restoring) || selection.locked || workspaceSync.loading || pageRefreshPending)return;
+  if((contextNavigationLocked() && !restoring) || pageRefreshPending)return;
+  if(selection.locked || workspaceSync.loading){
+    if (galleryEntry.intent) {
+      galleryEntry.waitForDownload();
+      $("#count").textContent = "采集篮解锁后继续加载";
+    } else {
+      showTaskDock("暂时无法重新加载","请等待下载或采集篮同步完成。",3000);
+    }
+    return;
+  }
   const revision = navigationRevision, order = galleryEntry.order;
   const {saved, target: intent, artistLoad, manualRefresh} = galleryEntry.start(activeSearchContext.kind, {
     tag: activeTagQuery, page: 1, filters: {...activeSearchFilters},
@@ -1913,10 +2013,13 @@ async function startGalleryLoad({restoring=false,refresh=false}={}){
 function openArtistPage(userId,options={}){
   const source=preparePageNavigation();
   if(source?.artist?.kind==="candidates" && !options.order)options={...options,order:galleryEntry.order};
-  const parent=source?.view==="discovery" || source?.view==="gallery" && source.artist?.kind!=="profile"?source
-    : source?.view==="detail" && source.contextReturns.detail?pageHistory?.find(page=>page.key===source.contextReturns.detail.key && (page.view==="discovery" || page.view==="gallery" && page.artist?.kind!=="profile")):null;
+  const parent = source?.view === "detail"
+    ? pageHistory.find(page => page.key === source.contextReturns.detail?.key)
+    : source;
+  const canReturn = parent?.view === "account" || parent?.view === "discovery" ||
+    (parent?.view === "gallery" && parent.artist?.kind !== "profile");
   const tag=userId?`uid:${userId}`:`author:${options.name}`;
-  void openLinkedSearch(tag,parent?{key:parent.key,label:parent.view==="discovery"?"发现":"搜索结果"}:null,options);
+  void openLinkedSearch(tag,canReturn ? {key:parent.key} : null,options);
 }
 
 document.addEventListener("click",event=>{
@@ -2054,7 +2157,7 @@ function render() {
   gallery.classList.add("in");
   grid.className = "grid";
   updateSelectionBar();
-  if(galleryEntry.intent && !items.length){
+  if(galleryEntry.intent && !resultSelectionEnabled && !items.length){
     renderedAuthorWorks=null;
     galleryInteraction.clear();grid.innerHTML='<p class="empty-state">选好排序后，点击开始加载。</p>';return;
   }
@@ -2065,7 +2168,7 @@ function render() {
       ? (searchOrderingPending
         ? '<p class="empty-state">已读取作品，正在确认日期排序；可点击“继续加载本页”继续确认有序结果。</p>'
         : '<p class="empty-state">本次尚未找到符合条件的作品，可点击“继续加载本页”再查一段。</p>')
-      : '<p class="empty-state">当前页没有符合安全范围的作品。</p>';
+      : '<p class="empty-state">当前页没有符合筛选条件的作品，请检查作品类型、AI、日期和内容范围。</p>';
     return;
   }
 
@@ -2103,24 +2206,6 @@ function markAuthorWorksViewed(){
     shown.acknowledged=false;
     console.warn("Unable to save the viewed artist works",error);
   });
-}
-
-async function refreshDownloadedIndicators() {
-  const generation = searchGeneration;
-  const ids = items.map(item => String(item.id)).filter(id => /^\d+$/.test(id));
-  const visibleIds = new Set(ids);
-  for (const id of downloadedPages.keys()) if (!visibleIds.has(id)) downloadedPages.delete(id);
-  if (!ids.length) return;
-  try {
-    const data = await fetchJson(`/api/library/catalog?${new URLSearchParams({ids: ids.join(",")})}`);
-    if (generation !== searchGeneration) return;
-    for (const id of ids) downloadedPages.set(id, data.pages?.[id] || []);
-    grid.querySelectorAll("[data-downloaded]").forEach(badge => {
-      const count = downloadedPages.get(badge.dataset.downloaded)?.length || 0;
-      badge.hidden = !count;
-      badge.textContent = `已下载 ${count}P`;
-    });
-  } catch { /* Download status is optional and must not hide search results. */ }
 }
 
 function renderPagination() {
@@ -2348,11 +2433,7 @@ function preparePageNavigation({record=true,keepNormalRead=false}={}) {
     if(!load?.intent.direct)galleryEntry.leave(load);
     const previous=searchLifecycle.reset({detach:true});
     searchPending=false;searchGeneration++;
-    if(previous){
-      restoreInterruptedSearch(previous);
-      artistPage.restore(previous.artist);contextReturns={...previous.contextReturns};
-      render();renderPagination();$("#count").textContent=previous.count;
-    }
+    if(previous)restoreInterruptedSearch(previous);
     grid.setAttribute("aria-busy","false");
     searchButton.textContent="开始寻找";cancelSearchButton.hidden=true;
   }
@@ -2360,6 +2441,12 @@ function preparePageNavigation({record=true,keepNormalRead=false}={}) {
   invalidateDetailView({keepNormalRead});
   syncSearchScopedControls();
   return pageHistory?.current() || null;
+}
+
+function resumeUnlockedSearch() {
+  if (selection.locked || workspaceSync.loading || contextNavigationLocked() || activeScrollSurface() !== window) return;
+  if (detachedSearchKey && resumeDetachedSearch()) return;
+  if (searchSurface === "gallery" && galleryEntry.intent?.waitingForDownload) void startGalleryLoad();
 }
 
 function resumeDetachedSearch(){
@@ -2401,17 +2488,19 @@ function capturePageState() {
   const {key,view,baseView}=capturePageIdentity();
   const normal=normalDetail;
   const form=Object.fromEntries(["tag","safety","workType","datePreset","startDate","endDate"].map(id=>[id,$(`#${id}`).value]));
+  form.chosenSearchKind=chosenSearchKind;
   form.includeAi=$("#includeAi").checked;form.fuzzySearch=$("#fuzzySearch").checked;
   return {
     key,view,baseView,cachedAt:Date.now(),authorization:lastKnownAuthorizationGeneration,detachedSearchKey,
     ...captureGalleryView(),
     form,searchSurface,account:accountView.snapshot(),discovery:discoveryView.snapshot(),reverse:sourceSearchView.snapshot(),accountOrigin,contextReturns:{...contextReturns},batch:document.body.classList.contains("batch-mode"),workspaceReturn,
-    normal:normal.context ? {item:normal.item,context:normal.context,page:normalDetailView.state().page,offset:normal.pageOffset,loadedAt:normal.loadedAt} : null,
-    normalId:normal?.artworkId || null,
+    normal:deferredDetail || (normal.context ? {item:normal.item,context:normal.context,page:normalDetailView.state().page,offset:normal.pageOffset,loadedAt:normal.loadedAt} : null),
+    normalId:deferredDetail?.id ?? normal.artworkId,
+    history:baseView==="history" ? historyView.snapshot() : null,
     basket:basketPageOpen() ? {mode:basketReturnMode,id:basketDetail.item?.id || null,offset:basketDetail.pageOffset,artworkOffset:basketArtworkOffset,
       originWorkspace:basketDetail.originWorkspace,stagePage:basketDetailView.state().page} : null,
-    quality:$("#quality").value,format:$("#format").value,viewerOffset:viewerPageOffset,
-    download:{saveRoot:$("#saveRoot").value,createFolder:$("#createFolder").checked,groupArtworks:$("#groupArtworks").checked,skipExisting:$("#skipExisting").checked,namingPreset:$("#downloadNamingPreset").value},
+    quality:deferredDetail?.quality ?? $("#quality").value,format:deferredDetail?.format ?? $("#format").value,viewerOffset:viewerPageOffset,
+    download:{batchDraftId,saveRoot:$("#saveRoot").value,createFolder:$("#createFolder").checked,groupArtworks:$("#groupArtworks").checked,skipExisting:$("#skipExisting").checked,namingPreset:$("#downloadNamingPreset").value},
     scroll:{window:{left:window.scrollX,top:window.scrollY},download:$("#downloadPage").scrollTop,basket:$("#basketPage").scrollTop,
       history:$("#historyPage").scrollTop,account:$("#accountPage").scrollTop,discovery:$("#discoveryPage").scrollTop,reverse:$("#reversePage").scrollTop,viewer:$("#allViewer").scrollTop},
   };
@@ -2466,6 +2555,8 @@ function assertNavigationAccount(state) {
 }
 function restoreInterruptedSearch(previous){
   const source = galleryEntry.linked ? {...previous.source, ...galleryEntry.snapshot()} : previous.source;
+  artistPage.restore(previous.artist);
+  contextReturns={...previous.contextReturns};
   restoreResultPage(source);
 }
 function restoreResultPage(source){
@@ -2479,8 +2570,13 @@ function restoreResultPage(source){
   items=source.items?.slice() || [];currentPage=source.page;pageNumbers=source.pages.slice();firstAvailablePage=source.first;preloadedThrough=source.through;
   searchHasMore=source.hasMore;searchOrderingPending=source.ordering;resultSelectionEnabled=source.ready && source.items!==null;searchLoadedAt=source.loadedAt;
   $("#tagTitle").textContent=source.label;$("#count").textContent=source.count;
-  if(retainCards){syncResultSelectionControls();updateSelectionBar();void cloudControls.hydrate();}else render();
-  renderPagination();syncSearchSortControl(source.sortMessage || "");
+  if(retainCards){updateSelectionBar();void cloudControls.hydrate();}else render();
+  if(resultSelectionEnabled)renderPagination();
+  else {
+    $("#pagination").replaceChildren();
+    updatePaginationDock();
+  }
+  syncSearchSortControl(source.sortMessage || "");
   scheduleSearchPrefetch(activeTagQuery,currentPage,activeSearchFilters,searchGeneration);
   if(!resultSelectionEnabled && !galleryEntry.intent)grid.innerHTML='<div class="empty-state"><b>准备就绪</b><p>输入标签后点击“开始寻找”。</p></div>';
 }
@@ -2492,70 +2588,80 @@ async function restorePageState(state,scope) {
   setWorkspace(["account","discovery","history","reverse"].includes(state.baseView)?state.baseView:null);
   detachedSearchKey=state.detachedSearchKey;
   searchSurface=state.searchSurface;accountOrigin=Boolean(state.accountOrigin);
-  artistPage.restore(state.artist,{resumeReads:state.baseView==="gallery"});
+  const reattaching = artistLoads.has(detachedSearchKey);
+  const saved = reattaching && state.source.items === null ? galleryViews.matchingPage(state.source) : null;
+  artistPage.restore(saved?.artist ?? state.artist,{resumeReads:state.baseView==="gallery"});
   for(const id of ["tag","safety","workType","datePreset","startDate","endDate"])$(`#${id}`).value=state.form[id];
   $("#includeAi").checked=state.form.includeAi;$("#fuzzySearch").checked=state.form.fuzzySearch;
-  syncSearchKind();syncDateInputs();
-  const source=state.source;
-  if(source.items===null && state.baseView==="gallery")galleryEntry.restore(source);
-  if(source.items===null && state.baseView==="gallery" && source.filters.order==="popular" && ["tags","uid"].includes(source.context.kind) && !source.intent){
+  syncSearchKind(state.form.chosenSearchKind);syncDateInputs();
+  const source = saved ? {...state.source, items:saved.source.items} : state.source;
+  // The old, evicted grid is only the fallback. Re-reading it would replace
+  // the identity of the actual search we are about to reattach.
+  const reloadGallery = source.items === null && state.baseView === "gallery" && !source.intent && !reattaching;
+  if (reloadGallery) galleryEntry.restore(source);
+  if(reloadGallery && source.filters.order==="popular" && ["tags","uid"].includes(source.context.kind)){
     activeTagQuery=source.query;activeSearchContext={...source.context};activeSearchFilters={...source.filters};
     if(!await scope.read(signal=>loadGalleryPopularity(source.page,{signal,restoring:true})))throw new Error("原排序页面读取失败，请重新准备人气排序");
-  }else if(source.items===null && state.baseView==="gallery" && !source.intent){
+  }else if(reloadGallery){
     if(!await scope.read(()=>search(source.query,source.page,source.filters,source.snapshot,{preferenceKind:source.preferenceKind,recordRecent:false})))throw new Error("原页面缓存已清理，读取失败，请重试");
   }else{
     restoreResultPage(source);
   }
   scope.check();
   searchSurface=state.searchSurface;
-  const wantsNormal=state.baseView==="detail" || state.baseView==="batch" || state.workspaceReturn==="download" || state.basket;
-  if(wantsNormal && state.normal){
+  const wantsDownload=state.baseView==="detail" || state.baseView==="batch" || state.workspaceReturn==="download" || state.basket?.originWorkspace==="download";
+  if(state.normal && !wantsDownload){
+    // A restored gallery still owns its download draft. Do not fetch or mount hidden images.
+    deferredDetail={...state.normal,id:state.normalId,quality:state.quality,format:state.format};
+  }else if(state.normal){
     const cached=availableDetail(state.normal.item);
     const item=cached || await scope.read(signal=>readArtworkDetail(state.normalId,{signal}));
     if(!cached)rememberArtworkDetail(item);
-    normalDetail.artworkId=item.id;renderDetail(item,state.normal.context);
-    normalDetail.loadedAt=state.normal.item?state.normal.loadedAt:Date.now();normalDetail.pageOffset=state.normal.offset;renderCollectionPageWindow(item);
-    normalDetailView.restorePage(state.normal.page);
+    renderDetail(item,state.normal.context,state.normal);
   }else if(state.baseView==="detail" && state.normalId){
     const index=items.findIndex(row=>String(row.id)===String(state.normalId));
     if(index<0)throw new Error("原作品不在可恢复列表中，请重新打开");
     await scope.read(()=>select(index,null,null,{restoring:true}));
   }
   if(state.batch){document.body.classList.add("batch-mode");renderBatchDownloadOptions(state.quality,state.format);updateBatchDetailSummary();}
-  if(state.baseView==="detail" || state.baseView==="batch" || state.workspaceReturn==="download" || state.basket?.originWorkspace==="download")openDownloadPage();
+  if(wantsDownload)openDownloadPage();
   if(state.basket){
-    if(selection.size){
-      openSelectionBasket({restoring:true});
-      basketArtworkOffset=state.basket.artworkOffset;openBasketArtworkPicker();
-      if(state.basket.mode==="detail" && state.basket.id && selection.has(state.basket.id)){
-        await scope.read(()=>openBatchCollection(state.basket.id,{restoring:true}));basketDetail.pageOffset=state.basket.offset;
-        basketDetailView.restorePage(state.basket.stagePage || 0);
-        if(basketDetail.item)renderCollectionWindowInto(basketDetail.item,$("#basketPages"),$("#basketPageMore"),basketDetail);
-      }
-    }else{
-      basketReturnMode="picker";$("#batchCollections").innerHTML='<p class="empty-state">采集篮为空</p>';
-      $("#batchCollections").hidden=false;$("#basketArtworkDetail").hidden=true;$("#basketTitle").textContent="采集篮";openBasketPage();
+    openSelectionBasket({restoring:true,artworkOffset:state.basket.artworkOffset});
+    if(state.basket.mode==="detail" && state.basket.id && selection.has(state.basket.id)){
+      await scope.read(()=>openBatchCollection(state.basket.id,{restoring:true}));basketDetail.pageOffset=state.basket.offset;
+      basketDetailView.restorePage(state.basket.stagePage || 0);
+      if(basketDetail.item)renderCollectionWindowInto(basketDetail.item,$("#basketPages"),$("#basketPageMore"),basketDetail);
     }
   }
-  if(state.baseView==="history")openLibrary(state.baseView,{restoring:true});
+  if(state.baseView==="history")await scope.read(()=>openLibrary("history",{restoring:true,history:state.history}));
   if(state.baseView==="account")await scope.read(()=>accountView.open({...state.account,scroll:state.scroll.account}));
   if(state.baseView==="discovery"){setWorkspace("discovery");await scope.read(()=>discoveryView.open({restore:state.discovery}));}
   if(state.baseView==="reverse")await scope.read(signal=>sourceSearchView.restore(state.reverse,{signal}));
   workspaceReturn=state.workspaceReturn;
   contextReturns={...state.contextReturns};
+  if(state.basket?.mode==="detail" && basketReturnMode==="picker"){
+    // The work was removed. The restored list must inherit its own parent.
+    const list=pageHistory.find(page=>page.key===state.contextReturns.basket?.key);
+    contextReturns.basket=list?.contextReturns.basket;
+  }
   if(state.view==="viewer"){
     openAllViewer({restoring:true});viewerPageOffset=state.viewerOffset;
     if(activeDetail().item)renderViewerWindow(activeDetail().item);
   }
-  for(const [id,value] of [["quality",state.quality],["format",state.format]])if([...$(`#${id}`).options].some(option=>option.value===value))$(`#${id}`).value=value;
+  restoreDownloadFormats(state);
   if(state.download){
-    $("#saveRoot").value=state.download.saveRoot;
-    for(const id of ["createFolder","groupArtworks","skipExisting"])$("#"+id).checked=state.download[id];
+    if(state.batch && state.download.batchDraftId!==batchDraftId){
+      applyDownloadDefaults();
+    }else{
+      $("#saveRoot").value=state.download.saveRoot;
+      $("#createFolder").checked=state.download.createFolder;
+      downloadDefaultsTouched=true;
+    }
+    for(const id of ["groupArtworks","skipExisting"])$("#"+id).checked=state.download[id];
     if(state.download.namingPreset){
       $("#downloadNamingPreset").value=visibleNamingPresets.some(preset=>preset.id===state.download.namingPreset)
         ? state.download.namingPreset : namingPreferences.defaultId;
     }
-    downloadDefaultsTouched=true;
   }
   updateFormatHint();syncSearchScopedControls();syncPreviewResources();
   const resumed = ["home","gallery"].includes(state.baseView) && resumeDetachedSearch();
@@ -2574,8 +2680,13 @@ function applyPageScroll(state) {
   updateFloatingChrome();updatePaginationDock();
 }
 
+function canRefreshCurrentPage() {
+  if (contextNavigationLocked() || pageRefreshPending || normalDetail.controller || basketDetail.controller || selection.locked) return false;
+  return activeScrollSurface() !== window || !(searchPending || searchLifecycle.sorting);
+}
+
 async function refreshCurrentPage() {
-  if(contextNavigationLocked() || pageRefreshPending || normalDetail.controller || basketDetail.controller || selection.locked)return;
+  if (!canRefreshCurrentPage()) return;
   checkpointNavigation();
   const state=capturePageState(),surface=activeScrollSurface();
   const previewScope=surface===window?document:surface;
@@ -2635,7 +2746,7 @@ async function refreshCurrentPage() {
   finally{if(pageRefreshController===controller){pageRefreshController=null;pageRefreshPending=false;syncSearchScopedControls();queueNavigationRecord();}}
 }
 
-createPageContextMenu({refresh:refreshCurrentPage,allowed:()=>!contextNavigationLocked() && !normalDetail.controller && !basketDetail.controller});
+createPageContextMenu({refresh:refreshCurrentPage,allowed:canRefreshCurrentPage});
 
 function setWorkspace(view) {
   if(view!=="reverse")sourceSearchView.suspend();
@@ -2645,9 +2756,15 @@ function setWorkspace(view) {
   if (view !== "download") normalDetailView.suspend();
   if (activeWorkspace === "history" && view !== "history") historyView.close();
   activeWorkspace = view;
-  if (view === "download" && normalDetail.artworkId && !normalDetail.item && !normalDetail.controller) {
-    // The outgoing navigation cancelled a read, but kept the user's target.
-    void loadNormalDetail(null);
+  if (view === "download" && !normalDetail.controller) {
+    if (deferredDetail) {
+      normalDetail.artworkId = deferredDetail.id;
+      normalDetail.context = deferredDetail.context;
+      void loadNormalDetail(availableDetail(deferredDetail.item));
+    } else if (normalDetail.artworkId && !normalDetail.item) {
+      // The outgoing navigation cancelled a read, but kept the user's target.
+      void loadNormalDetail(null);
+    }
   }
   if(view || searchSurface!=="gallery")artistPage.suspend();
   else if(!searchPending && !pageHistory?.status().restoring)artistPage.resume();
@@ -2689,15 +2806,15 @@ function navigatePrimary(hash) {
   }
 }
 
-function openLibrary(view,{restoring=false}={}) {
+function openLibrary(view,{restoring=false,history}={}) {
   if(view==="favorites"){void openAccount("bookmarks");return;}
-  if(!restoring)preparePageNavigation();
+  const parent=restoring?null:preparePageNavigation();
+  if(parent && parent.view!==view)contextReturns={history:{key:parent.key}};
   accountOrigin=false;
-  contextReturns={};
   if (!libraryWorkspaceOpen()) workspaceReturn = activeWorkspace;
   closeAllViewer();
   setWorkspace(view);
-  if (view === "history") historyView.open();
+  if (view === "history") return historyView.open(history);
 }
 
 function closeLibrary({record=true}={}) {
@@ -2721,8 +2838,6 @@ function openBasketFromNavigation() {
 }
 $("#navBasket").onclick = openBasketFromNavigation;
 $("#basketEntry").onclick = openBasketFromNavigation;
-$("#historyBack").onclick = closeLibrary;
-$("#downloadBack").onclick = () => navigatePrimary("#gallery");
 
 function availableDetail(item) {
   if (!item || item.source !== "pixiv") return item;
@@ -2761,7 +2876,7 @@ async function loadNormalDetail(item, restoring = false) {
       if (controller.signal.aborted) return;
       rememberArtworkDetail(item);
     }
-    renderDetail(item, normalDetail.context);
+    renderDetail(item, normalDetail.context, deferredDetail);
   } catch (error) {
     if (restoring) throw error;
     if (controller.signal.aborted) return;
@@ -2855,6 +2970,13 @@ function detailView(prefix, deck, position) {
 const normalDetailView = detailView("d", "#deck", "#deckHint");
 const basketDetailView = detailView("basketDetail", "#basketDetailDeck", "#basketDetailDeckHint");
 
+function restoreDownloadFormats({quality,format}) {
+  for (const [id,value] of [["quality",quality],["format",format]]) {
+    const select = $("#" + id);
+    if ([...select.options].some(option => option.value === value && !option.disabled)) select.value = value;
+  }
+}
+
 function renderSingleDownloadOptions(item, preserve = false) {
   if(!preserve)applyDownloadDefaults();
   const quality = preserve ? $("#quality").value : null;
@@ -2869,18 +2991,21 @@ function renderSingleDownloadOptions(item, preserve = false) {
   $("#format").value = formats.some(option => option.id === format) ? format : formats[0]?.id || "source";
 }
 
-function renderDetail(item, detailContext) {
-  normalDetail.loadedAt = Date.now();
+function renderDetail(item, detailContext, resume = null) {
+  deferredDetail = null;
+  normalDetail.loadedAt = resume?.item ? resume.loadedAt : Date.now();
   normalDetailView.reset();
   normalDetail.artworkId = item.id;
   normalDetail.needsRender = false;
   normalDetail.item = item;
   normalDetail.context = { ...detailContext };
-  normalDetail.pageOffset = 0;
+  normalDetail.pageOffset = resume?.offset ?? 0;
   const visible = normalDetailView.render(item);
+  if (resume?.page) normalDetailView.restorePage(resume.page);
   renderCollectionPageWindow(item);
   $("#viewAll").hidden = item.pages <= visible;
-  renderSingleDownloadOptions(item);
+  renderSingleDownloadOptions(item, Boolean(resume));
+  if (resume?.quality) restoreDownloadFormats(resume);
   $("#download").textContent = downloadButtonLabel(item);
   syncSearchScopedControls();
   updateFormatHint();
@@ -2912,7 +3037,6 @@ function bindCollectionPageInputs(pagesRoot, item) {
         return;
       }
       updateSelectionBar();
-      syncResultSelectionControls();
       if (basketPageOpen()) {
         syncBasketHeader();
         syncBasketArtworkMeta();
@@ -2937,7 +3061,10 @@ function renderCollectionWindowInto(item, pagesRoot, moreButton, detail = normal
   attachUgoiraHoverTargets(pagesRoot);
   bindCollectionPageInputs(pagesRoot, item);
   moreButton.hidden = pages.length <= DETAIL_PAGE_WINDOW;
-  moreButton.textContent = `${start + 1}–${Math.max(start + 1, end)} / ${pages.length} · 显示后 ${DETAIL_PAGE_WINDOW} 张`;
+  const next = end === pages.length ? 0 : end;
+  const nextEnd = Math.min(next + DETAIL_PAGE_WINDOW, pages.length);
+  const range = nextEnd === next + 1 ? String(nextEnd) : `${next + 1}–${nextEnd}`;
+  moreButton.textContent = `${start + 1}–${end} / ${pages.length} · ${next ? "显示" : "回到"}第 ${range} 张`;
 }
 
 function renderCollectionPageWindow(item = normalDetail.item) {
@@ -3012,7 +3139,6 @@ function closeAllViewer() {
 }
 
 $("#viewAll").onclick = openAllViewer;
-$("#closeViewer").onclick = () => { if(pageRefreshPending)return;checkpointNavigation(); closeAllViewer(); };
 function advanceCollectionWindow(item, rerender, detail = normalDetail) {
   const pageCount = (item?.pageImages || []).length;
   detail.pageOffset = detail.pageOffset + DETAIL_PAGE_WINDOW >= pageCount
@@ -3054,6 +3180,12 @@ function updateBatchDetailSummary() {
 function showBatchDetail() {
   const parent=preparePageNavigation();
   contextReturns.detail={key:parent?.key ?? capturePageIdentity().key};
+  // Editing a batch opens the basket over its live form. Keep the entire draft.
+  if (basketDetail.originWorkspace === "download" && document.body.classList.contains("batch-mode")) {
+    closeBasketPage();
+    updateBatchDetailSummary();
+    return;
+  }
   const quality = $("#quality").value;
   const format = $("#format").value;
   clearDetail();
@@ -3091,9 +3223,6 @@ function closeBasketPage() {
   $("#basketViewAll").hidden = true;
   if (!wasOpen) return;
   if (normalDetail.item && normalDetail.needsRender) refreshDetailControls(normalDetail.item, false);
-  $("#collectionPages").querySelectorAll("[data-collection-page]").forEach(box => {
-    box.checked = selection.isPageSelected(normalDetail.item?.id, Number(box.dataset.collectionPage));
-  });
   invalidateDetailView({keepNormalRead: activeWorkspace === "download"});
   syncSearchScopedControls();
   updateFloatingChrome();
@@ -3173,7 +3302,7 @@ function syncBasketHeader() {
   $("#batchSummary").textContent = `${selectedCount}/${chosen.length} 个作品已勾选 · ${selectedPageCount()}/${MAX_SELECTED_PAGES} 张`;
 }
 
-function openSelectionBasket({fromSidebar=false,restoring=false}={}) {
+function openSelectionBasket({fromSidebar=false,restoring=false,artworkOffset=0}={}) {
   if (!restoring && contextNavigationLocked()) return;
   if (fromSidebar && !libraryWorkspaceOpen() && basketPageOpen() && basketReturnMode === "picker") return;
   const parent=restoring?null:preparePageNavigation({keepNormalRead: activeWorkspace === "download"});
@@ -3182,12 +3311,12 @@ function openSelectionBasket({fromSidebar=false,restoring=false}={}) {
     closeAllViewer();
   }
   const rows = selection.snapshot();
-  if (!rows.length) {
+  if (!rows.length && !restoring) {
     $("#pageSelectionStatus").textContent = "请先勾选至少一个作品";
     return;
   }
-  const fromDownload = parent?.baseView === "detail" || parent?.baseView === "batch";
-  contextReturns.basket = fromSidebar && !fromDownload ? null : {key:parent?.key ?? capturePageIdentity().key};
+  if (!restoring) contextReturns.basket = {key:parent?.key ?? capturePageIdentity().key};
+  $("#basketToast").textContent = "";
   batchCandidateItems = rows.map(row => row.item);
   batchCandidateContextByArtwork.clear();
   batchCandidateResultPageByArtwork.clear();
@@ -3195,7 +3324,7 @@ function openSelectionBasket({fromSidebar=false,restoring=false}={}) {
     batchCandidateContextByArtwork.set(row.id, row.context);
     batchCandidateResultPageByArtwork.set(row.id, row.resultPage);
   }
-  basketArtworkOffset = 0;
+  basketArtworkOffset = artworkOffset;
   ensureDownloadOptionDefaults();
   openBasketArtworkPicker();
   openBasketPage();
@@ -3221,9 +3350,7 @@ function applyBasketArtworkSelection(item, box) {
     selectionLabel.title = selectionLabel.textContent;
   }
 
-  const selectedCount = batchCandidateItems.filter((candidate) => selection.has(candidate.id)).length;
-  $("#batchSummary").textContent = `${selectedCount}/${batchCandidateItems.length} 个作品已勾选 · ${selectedPageCount()}/${MAX_SELECTED_PAGES} 张`;
-  syncResultSelectionControls();
+  syncBasketHeader();
   return true;
 }
 
@@ -3245,9 +3372,8 @@ function openBasketArtworkPicker() {
   basketArtworkOffset = start;
   ensureDownloadOptionDefaults();
   showBasketPane("picker");
-  const selectedCount = chosen.filter((item) => selection.has(item.id)).length;
   $("#basketTitle").textContent = "采集篮";
-  $("#batchSummary").textContent = `${selectedCount}/${chosen.length} 个作品已勾选 · ${selectedPageCount()}/${MAX_SELECTED_PAGES} 张`;
+  syncBasketHeader();
   const navigation = chosen.length > BASKET_ARTWORK_WINDOW
     ? `<div class="pagination basket-window-pagination" style="grid-column:1/-1" aria-label="采集篮作品分页"><button type="button" data-basket-window="${Math.max(0, start - BASKET_ARTWORK_WINDOW)}" ${start === 0 ? "disabled" : ""}>← 前 ${BASKET_ARTWORK_WINDOW} 件</button><span>${start + 1}–${end} / ${chosen.length}</span><button type="button" data-basket-window="${Math.min(lastStart, start + BASKET_ARTWORK_WINDOW)}" ${end >= chosen.length ? "disabled" : ""}>后 ${BASKET_ARTWORK_WINDOW} 件 →</button></div>`
     : "";
@@ -3331,7 +3457,6 @@ function pumpBasketThumbnails() {
           preview.alt = fresh.title;
         }
         updateSelectionBar();
-        syncResultSelectionControls();
         syncBasketHeader();
       }).catch(() => {
         if (generation === basketThumbnailWindow) image.alt = "预览暂未加载，点击作品重试";
@@ -3413,17 +3538,27 @@ function updateDetailDownloadProgress(task,status) {
   const progress={taskId:task.id,status,done:task.savedCount,
     total:downloadTotalPages(task)};
   if(task.kind==="single"){
-    const {id,pages}=task.taskOptions.body;
-    detailDownloadProgress={...progress,artworkId:id,pages};
+    const {id,pages,...options}=task.taskOptions.body;
+    detailDownloadProgress={...progress,artworkId:id,pages,options};
   }
-  else batchDownloadProgress={...progress,selectionKey:task.selectionKey || null,cleared:status==="success" && !selection.size};
+  else batchDownloadProgress={...progress,options:task.taskOptions,selectionKey:task.selectionKey || null,cleared:status==="success" && !selection.size};
   renderDetailDownloadProgress();
+}
+
+function matchesDownloadOutput(progress) {
+  if (progress.status !== "success") return true;
+  const saved = progress.options;
+  const current = readDownloadOptions();
+  return saved.quality === current.quality && saved.ugoiraFormat === current.ugoiraFormat &&
+    saved.saveRoot === current.saveRoot && saved.createFolder === current.createFolder &&
+    saved.groupArtworks === current.groupArtworks && namingKey(saved.namingRule) === namingKey(current.namingRule);
 }
 
 function progressForArtwork(item) {
   if (!item || String(detailDownloadProgress?.artworkId) !== String(item.id)) return null;
   const pages = currentDownloadPages(item);
   const progress = detailDownloadProgress;
+  if (!matchesDownloadOutput(progress)) return null;
   return pages.length === progress.pages.length && pages.every((page,index) => page === progress.pages[index])
     ? progress : null;
 }
@@ -3431,7 +3566,8 @@ function progressForArtwork(item) {
 function renderDetailDownloadProgress() {
   const batch=document.body.classList.contains("batch-mode");
   const matchingBatch=batch && batchDownloadProgress && (batchDownloadProgress.cleared
-    ? !selection.size : batchDownloadProgress.selectionKey===downloads.selectionKey(selectedGroups()));
+    ? !selection.size
+    : matchesDownloadOutput(batchDownloadProgress) && batchDownloadProgress.selectionKey===downloads.selectionKey(selectedGroups()));
   const state=batch
     ? (matchingBatch ? batchDownloadProgress:{status:"idle",done:0,total:selectedPageCount()})
     : progressForArtwork(normalDetail.item) || {status:"idle",done:0,total:currentDownloadPages(normalDetail.item).length};
@@ -3472,17 +3608,16 @@ function setDownloadSelectionLocked(locked) {
   updatePaginationDock();
   if (!locked) {
     void restoreWorkspaceWhenUnlocked();
-    if (detachedSearchKey && activeScrollSurface()===window) resumeDetachedSearch();
+    resumeUnlockedSearch();
     scheduleSearchPrefetch(activeTagQuery, currentPage, activeSearchFilters, searchGeneration);
   }
 }
 
 function scrollToResults() {
-  if (!selection.locked) {
-    closeAllViewer();
-    closeBasketPage();
-    setWorkspace(null);
-  }
+  // A transfer locks the selection and new reads, not the destination of a link.
+  closeAllViewer();
+  closeBasketPage();
+  setWorkspace(null);
   $("#gallery").scrollIntoView({ behavior: "auto" });
 }
 
@@ -3578,7 +3713,6 @@ async function openBatchCollection(id,{restoring=false}={}) {
   const parent=restoring?null:preparePageNavigation({keepNormalRead: activeWorkspace === "download"});
   let item = selection.get(id)?.item || batchCandidateItems.find((candidate) => candidate.id === id);
   if (!item) return;
-  contextReturns.basket={key:parent?.key ?? capturePageIdentity().key};
   const controller = basketDetail.controller = new AbortController();
   try {
     if (item.source === "pixiv" && (!item.pageImages || staleBasketPreviewIds.has(String(item.id)) || workspaceSync.pageCheck(item.id))) {
@@ -3588,6 +3722,7 @@ async function openBatchCollection(id,{restoring=false}={}) {
       rememberArtworkDetail(item);
     }
     if (controller.signal.aborted) return;
+    if (!restoring) contextReturns.basket={key:parent?.key ?? capturePageIdentity().key};
     basketDetail.artworkId = item.id;
     basketDetail.item = item;
     basketDetail.context = {
@@ -3602,6 +3737,7 @@ async function openBatchCollection(id,{restoring=false}={}) {
   } catch (error) {
     if (restoring) throw error;
     if (controller.signal.aborted) return;
+    $("#basketTitle").textContent = "采集篮";
     announceToast(error.message || "作品详情加载失败");
   } finally {
     if (controller === basketDetail.controller) basketDetail.controller = null;
@@ -3629,7 +3765,6 @@ $("#basketClearConfirm").onclick = () => {
   $("#basketPages").innerHTML = "";
   $("#basketToast").textContent = "已清空采集篮";
   openBasketArtworkPicker();
-  syncResultSelectionControls();
   $("#basketPage").scrollTop = 0;
 };
 $("#selectAllPage").onclick = selectAllCurrentPage;
@@ -3654,21 +3789,27 @@ $("#batchDownload").onclick = async () => {
     announceToast("请至少选择一张图片");
     return;
   }
-  const task = downloads.batch(groups, readDownloadOptions(), requestPolicy.mode);
-  return runDownload(task);
+  const options = readDownloadOptions();
+  return submitDownload(downloads.batch(groups, options, requestPolicy.mode), options);
 };
 
 addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
-  if (document.querySelector("dialog[open]")) return;
+  if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing) return;
+  if (document.querySelector("dialog[open]") || contextNavigationLocked()) return;
+  const surface = activeScrollSurface();
+  if (surface === window && (searchSurface !== "gallery" || event.target.closest?.("#searchForm"))) return;
+  const back = (surface === window ? gallery : surface).querySelector("[data-context-back]:not([hidden])");
+  if (back) {
+    back.click();
+    return;
+  }
   if (!$("#allViewer").hidden) {
     checkpointNavigation();
     closeAllViewer();
     return;
   }
   if (libraryWorkspaceOpen()) { closeLibrary(); return; }
-  if (contextNavigationLocked()) return;
-  if (basketPageOpen()) $("#basketBack").click();
+  if (basketPageOpen()) closeBasketPage();
   else if (activeWorkspace === "download") navigatePrimary("#gallery");
 });
 
@@ -3679,8 +3820,10 @@ function updateFormatHint() {
 
 $("#format").onchange = updateFormatHint;
 $("#searchForm").onsubmit = async (event) => {
-  event.preventDefault();preparePageNavigation();accountOrigin=false;
-  const revision=navigationRevision,tag=$("#tag").value,filters=readSearchFilters(),kind=searchKind.value;
+  event.preventDefault();
+  if (selection.locked || workspaceSync.loading) return;
+  preparePageNavigation();accountOrigin=false;
+  const revision=navigationRevision,tag=searchQueryFromForm(),filters=readSearchFilters(),kind=searchKind.value;
   scrollToResults();
   try{await browseOptions.ready();}
   catch(error){console.warn("Search will use the last available browsing preferences",error);}
@@ -3715,6 +3858,7 @@ $("#browseFolder").onclick = async () => {
     if (data.selected) {
       $("#saveRoot").value = data.selected;
       downloadDefaultsTouched=true;
+      renderDetailDownloadProgress();
       announceToast(`保存位置：${data.selected}`);
     } else if (data.cancelled) {
       announceToast("已取消目录选择");
@@ -3737,8 +3881,8 @@ $("#download").onclick = async () => {
     announceToast("请至少勾选一张图片");
     return;
   }
-  const task = downloads.single(item, pages, normalDetail.context || activeSearchContext, readDownloadOptions(), requestPolicy.mode);
-  return runDownload(task);
+  const options = readDownloadOptions();
+  return submitDownload(downloads.single(item, pages, normalDetail.context || activeSearchContext, options, requestPolicy.mode), options);
 };
 
 async function syncAuthStatus() {
@@ -4053,7 +4197,10 @@ document.querySelectorAll("dialog").forEach((modal) => {
 });
 
 pageHistory=createNavigationHistory({capture:capturePageState,restore:restorePageState,validate:assertNavigationAccount,allowed:()=>true,
-  canCapture:()=>!pageRefreshPending,beforeNavigate:()=>preparePageNavigation({record:false}),changed:syncPageHistoryControls,prune:pruneNavigationCache});
+  // A gallery refresh owns a resumable read. Other refreshes can be halfway
+  // through replacing page data and must keep the previous stable snapshot.
+  canCapture:()=>!pageRefreshPending || Boolean(searchLifecycle.load?.intent.direct),
+  beforeNavigate:()=>preparePageNavigation({record:false}),changed:syncPageHistoryControls,prune:pruneNavigationCache});
 document.querySelectorAll("[data-context-back]").forEach(button=>{
   button.onclick=()=>{
     if(contextNavigationLocked())return;

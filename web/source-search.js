@@ -58,13 +58,23 @@ globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,
   }
   function choose(selected){
     if(busy || !selected)return;
-    if(selected.size>12*1024*1024){message("请选择不超过 12 MiB 的图片",true);return;}
-    if(!/\.(?:jpe?g|png|webp|gif|bmp)$/i.test(selected.name) && !/^image\/(?:jpeg|png|webp|gif|bmp|x-ms-bmp)$/.test(selected.type)){
-      message("支持 JPG、PNG、WebP、GIF 和 BMP 图片",true);return;
+    // The picker may otherwise suppress a re-selection after a drop or paste.
+    find("[data-source-file]").value="";
+    const image=find("[data-source-input-image]");
+    const oversized=selected.size>12*1024*1024;
+    const supported=/\.(?:jpe?g|png|webp|gif|bmp)$/i.test(selected.name) || /^image\/(?:jpeg|png|webp|gif|bmp|x-ms-bmp)$/.test(selected.type);
+    if(oversized || !supported){
+      file=null;imageUrl="";
+      image.hidden=true;image.removeAttribute("src");
+      find("[data-source-file-name]").textContent="";
+      controls();
+      message(oversized?"图片超过 12 MiB，请重新选择。":"请重新选择 JPG、PNG、WebP、GIF 或 BMP 图片。",true);
+      changed();
+      return;
     }
     file=selected;imageUrl=URL.createObjectURL(selected);urls.push(imageUrl);
     while(urls.length>8)URL.revokeObjectURL(urls.shift());
-    const image=find("[data-source-input-image]");image.src=imageUrl;image.hidden=false;
+    image.src=imageUrl;image.hidden=false;
     find("[data-source-file-name]").textContent=selected.name;
     clearTimeout(timer);clearTimeout(clickTimer);sequence++;viewReceipt=null;job=null;render();
     message("图片已就绪，点击「上传并查找」开始。");changed();
@@ -323,6 +333,11 @@ globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,
       }
     }
   };
+  find("[data-source-manual-id]").addEventListener("keydown",event=>{
+    if(event.key!=="Enter" || event.isComposing || event.repeat)return;
+    event.preventDefault();
+    find("[data-source-manual-open]").click();
+  });
   find("[data-source-manual-open]").onclick=()=>{
     if(!allowed())return;
     const value=find("[data-source-manual-id]").value.trim();
@@ -424,8 +439,10 @@ globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,
         || job && ["queued","searching","verification"].includes(job.state));render();
       const status=viewReceipt?.error || (viewReceipt?.pending?
         (viewReceipt.taskId?"正在确认原任务的验证入口…":"正在准备搜图副本…"):job?.message);
-      message(expired?[status,"图片预览已释放，重新查询请选择图片。"].filter(Boolean).join(" · ")
-        : status || "选择图片后，点击上传查询。",Boolean(viewReceipt?.error || job?.state==="error"));
+      const hint=expired?"图片预览已释放，请重新选择图片。"
+        : imageUrl && !file && !busy?"仅供预览，重新查询请重新选择图片。":"";
+      message([status,hint].filter(Boolean).join(" · ") || (file?"图片已就绪，点击「上传并查找」开始。":"选择图片后，点击上传查询。"),
+        Boolean(viewReceipt?.error || job?.state==="error"));
       if(busy && job?.id)void poll(sequence);
     },
     refresh(){

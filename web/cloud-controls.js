@@ -23,6 +23,7 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
   const get=(kind,id)=>states[kind].get(id) || {known:false,active:null,privacy:null,tags:null,relationRevision:-1};
   const sameEpoch=(revision,generation)=>revision===epoch && generation===session().generation;
   const sameSession=(revision,generation)=>revision===sessionEpoch && generation===session().generation;
+  const canPrepareBackground=()=>!clearing && Date.now()>=autoNotBefore;
 
   function paint(){
     const logged=session().logged;
@@ -100,6 +101,14 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
     if(prefsLoaded)return Promise.resolve();
     if(!settingsPromise){let pending;pending=loadPreferences().finally(()=>{if(settingsPromise===pending)settingsPromise=null;});settingsPromise=pending;}
     return settingsPromise;
+  }
+  async function shouldClearBasket(){
+    const revision=sessionEpoch,generation=session().generation;
+    await preferenceWrites;
+    if(!sameSession(revision,generation) || !await loadPreferences(true))return false;
+    // A preference edit can be queued while the read is in flight.
+    await preferenceWrites;
+    return sameSession(revision,generation) && prefs.clearBasketAfterDownload === true;
   }
   // Settings writes are serialized, but a cache clear can finish independently.
   // Keep failures only for the overlapping operations, until their last write settles.
@@ -192,7 +201,10 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
         if(typeof data.clearRevision==="string" && data.clearRevision!==cacheRevision){
           const changedRevision=cacheRevision!==undefined;
           cacheRevision=data.clearRevision;
-          if(changedRevision){states={bookmark:new Map(),follow:new Map()};cleared();}
+          if(changedRevision){
+            retireCacheReads();
+            finishCacheClear();
+          }
         }
         owner=data.owner;if(syncAtStart===syncVersion)syncState=data.sync;
         for(const kind of ["bookmark","follow"])for(const [id,state] of Object.entries(data.states[kind])){
@@ -370,18 +382,19 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
       await initializeSync();
       if(!sameEpoch(revision,generation) || !initialSyncReady || clearing || !session().logged)return;
     }
-    if(prefs.autoFollowing && Date.now()>=autoNotBefore && !updatesBusy && Date.now()-lastUpdateCheck>=(updatesRemaining?30000:Number(prefs.syncMinutes)*60000)){
+    const automatic=canPrepareBackground();
+    if(prefs.autoFollowing && automatic && !updatesBusy && Date.now()-lastUpdateCheck>=(updatesRemaining?30000:Number(prefs.syncMinutes)*60000)){
       updatesBusy=true;lastUpdateCheck=Date.now();const revision=epoch,generation=session().generation;
       void checkUpdates({continuing:updatesRemaining}).then(result=>{if(sameEpoch(revision,generation))updatesRemaining=Boolean(result.hasMore);})
         .catch(error=>{if(sameEpoch(revision,generation))console.warn("Followed author update check failed",error);})
         .finally(()=>{if(sameEpoch(revision,generation))updatesBusy=false;});
     }
     if(syncBusy || !manual.size && Date.now()-lastSyncAttempt<1000)return;
-    if(prefs.autoSync && Date.now()>=autoNotBefore && (!accountPrepared || (Date.now()/1000-auxiliaryCompleted)/60>=Number(prefs.syncMinutes))){
+    if(prefs.autoSync && automatic && (!accountPrepared || (Date.now()/1000-auxiliaryCompleted)/60>=Number(prefs.syncMinutes))){
       void prepareAccountData({network:true,refresh:accountPrepared});
     }
     const candidates=["bookmark","follow"],now=Date.now();
-    const due=candidates.map((_,offset)=>candidates[(syncTurn+offset)%2]).find(candidate=>manual.has(candidate) || prefs.autoSync && now>=autoNotBefore &&
+    const due=candidates.map((_,offset)=>candidates[(syncTurn+offset)%2]).find(candidate=>manual.has(candidate) || prefs.autoSync && automatic &&
       now>=(scanFailures.get(candidate)?.retryAt || 0) &&
       (syncState[candidate]?.running || !syncState[candidate]?.completed || (now-syncState[candidate].completed*1000)/60000>=Number(prefs.syncMinutes)));
     if(!due)return;
@@ -421,14 +434,34 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
     trackSave(result,["clearCache"]);
     return result;
   }
+  // Local and peer clears invalidate reads and unsubmitted clicks. Already
+  // submitted writes keep their session ownership until the server replies.
+  function retireCacheReads(){
+    epoch++;
+    close();
+    manual.clear();
+    restart.clear();
+    initialSync=null;
+    if(updatesBusy)lastUpdateCheck=0;
+    updatesBusy=false;
+    auxiliaryBusy=false;
+  }
+  function finishCacheClear(){
+    states={bookmark:new Map(),follow:new Map()};
+    syncState={};syncError="";auxiliaryError="";scanFailures.clear();
+    syncBusy=false;syncRequest=null;syncJob=null;
+    lastUpdateCheck=0;updatesRemaining=false;
+    accountPrepared=false;auxiliaryCompleted=0;
+    autoNotBefore=Date.now()+Number(prefs.syncMinutes)*60000;
+    cleared();
+  }
   async function clearAccountCache(job){
     const {generation}=job;
     let completed=false;
     notifySettings();
-    epoch++;close();manual.clear();restart.clear();hydration=null;hydrationAgain=null;
+    retireCacheReads();
+    hydration=null;hydrationAgain=null;
     paint();
-    if(updatesBusy)lastUpdateCheck=0;
-    updatesBusy=false;auxiliaryBusy=false;
     async function readRevision(){
       const result=await request("/api/cloud/state?works=&authors=",{},30000);
       if(generation!==session().generation || result.authorizationGeneration!==generation)throw new Error("账号已改变，请重新操作");
@@ -457,11 +490,8 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
         cacheRevision=after;
       }
       if(clearJob!==job || generation!==session().generation)throw new Error("账号已改变，请重新操作");
-      states={bookmark:new Map(),follow:new Map()};syncState={};syncError="";auxiliaryError="";scanFailures.clear();
-      lastUpdateCheck=0;updatesRemaining=false;
-      auxiliaryBusy=false;accountPrepared=false;auxiliaryCompleted=0;
-      autoNotBefore=Date.now()+Number(prefs.syncMinutes)*60000;
-      cleared();paint();notifySettings();report("当前账号缓存已清除");
+      finishCacheClear();
+      paint();notifySettings();report("当前账号缓存已清除");
       completed=true;
     }finally{if(clearJob===job){
       clearing=false;clearJob=null;notifySettings();paint();
@@ -508,7 +538,7 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
       await prepareAccountData({network:false});
       if(!sameEpoch(revision,generation))return;
       initialSyncReady=true;
-      if(prefs.autoSync)void prepareAccountData({network:true,refresh:true});
+      if(prefs.autoSync && canPrepareBackground())void prepareAccountData({network:true,refresh:true});
     }).catch(error=>{
       if(!sameEpoch(revision,generation))return;
       settingsRetryAt=Date.now()+5000;
@@ -537,8 +567,8 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
       node.nodeType===1 && (node.matches(selector) || node.querySelector(selector))))){paint();schedule();}
   }).observe(document.body,{subtree:true,childList:true});
   setInterval(()=>{void tick();},5000);
-  return {get busy(){return busy.size>0 || checkingDefault===popupVersion;},canPrepareBackground:()=>!clearing && Date.now()>=autoNotBefore,
-    settled,readCacheRevision,
+  return {get busy(){return busy.size>0 || checkingDefault===popupVersion;},canPrepareBackground,
+    settled,readCacheRevision,shouldClearBasket,
     get preferencesLoaded(){return prefsLoaded;},
     setSession,hydrate,refresh,clearCache,savePreferences,ready,getPreferences:()=>({...prefs}),getSync:()=>structuredClone(syncState)};
 };
