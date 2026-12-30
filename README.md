@@ -4,7 +4,7 @@
 
 <h1 align="center">MOKU</h1>
 <p align="center"><strong>Windows 上的 Pixiv 浏览、收藏与下载工具</strong></p>
-<p align="center">逛榜单，追画师，把喜欢的那几张挑出来一起下载。</p>
+<p align="center">集浏览、下载、收藏、榜单、账号管理为一体的工具。</p>
 
 <p align="center">
   <a href="https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/releases/latest"><img src="https://img.shields.io/github/v/release/Xirti/Pixiv-Bulk-Image-Downloader?label=Release" alt="最新版本"></a>
