@@ -8,41 +8,65 @@ function createDownloadHistoryView({ fetchJson, showDialog }) {
   let page = 1, query = "", generation = 0;
   let controller = null, pendingDelete = null;
   let loading = false, deleting = false;
-  let total = 0, rows = [];
+  let rows = [], latestId = null;
 
   function syncControls() {
     const busy = loading || deleting;
-    get("historyClear").disabled = busy || !total;
-    get("historyDeleteSelected").disabled = busy || !selected.size;
-    get("historySelectedCount").textContent = selected.size ? `已选 ${selected.size} 条` : "";
+    get("historyClear").hidden = Boolean(query);
+    get("historyClear").disabled = busy || !latestId;
+    get("historyDeleteSelected").disabled = busy || !rows.length || !selected.size;
+    get("historySelectedCount").textContent = rows.length && selected.size ? `已选 ${selected.size} 条` : "";
     const all = get("historySelectAll");
     const count = rows.filter(row => selected.has(row.id)).length;
     all.disabled = busy || !rows.length;
     all.checked = rows.length > 0 && count === rows.length;
     all.indeterminate = count > 0 && count < rows.length;
     get("historyRefresh").disabled = deleting;
-    get("historyList").querySelectorAll("[data-select-history], [data-delete-history]").forEach(button => { button.disabled = busy; });
+    get("historyPagination").inert = busy;
+    get("historyList").querySelectorAll("input, button").forEach(control => { control.disabled = busy; });
   }
 
-  async function load(target = page) {
+  function cancelDelete() {
+    pendingDelete = null;
+    get("historyClearDialog").close();
+  }
+
+  function refresh() {
+    if (get("historyPage").hidden) return;
+    if (!pendingDelete) return load(page, {refresh: true});
+    // Several batches can finish while the same confirmation is open.
+    get("historyClearDialog").addEventListener("close", refresh, {once: true});
+  }
+
+  async function load(target = page, {refresh = false, notice = ""} = {}) {
     if (deleting) return;
+    if (pendingDelete) cancelDelete();
     controller?.abort();
     controller = new AbortController();
     const current = ++generation;
     loading = true;
-    rows = [];
-    get("historyStatus").textContent = "正在读取本机记录…";
-    get("historyList").innerHTML = "";
-    get("historyPagination").innerHTML = "";
+    // Keep the current page mounted during refresh so the scroll range never collapses.
+    if (!refresh || !rows.length) {
+      rows = [];
+      latestId = null;
+      get("historyStatus").textContent = "正在读取本机记录…";
+      get("historyList").replaceChildren();
+      get("historyPagination").replaceChildren();
+    }
     syncControls();
     try {
       const params = new URLSearchParams({ page: target, query });
+      if (selected.size) params.set("includeIds", "1");
       const data = await fetchJson(`/api/library/history?${params}`, { signal: controller.signal });
       if (current !== generation) return;
       page = data.page;
-      total = data.total;
       rows = data.items;
-      get("historyStatus").textContent = `${total} 条${query ? "匹配" : ""}记录`;
+      latestId = data.latestId;
+      if (selected.size) {
+        const remaining = new Set(data.matchingIds ?? rows.map(row => row.id));
+        for (const id of selected) if (!remaining.has(id)) selected.delete(id);
+      }
+      get("historyStatus").textContent = notice || `${data.total} 条${query ? "匹配" : ""}记录`;
       get("historyList").innerHTML = rows.map((row, index) => {
         const time = new Date(row.completedAt).toLocaleString(undefined, {year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false});
         const format = row.format === "source" ? (row.workType === "ugoira" ? "帧 ZIP + JSON" : "源格式") : row.format.toUpperCase();
@@ -62,7 +86,7 @@ function createDownloadHistoryView({ fetchJson, showDialog }) {
         };
       });
       get("historyList").querySelectorAll("[data-delete-history]").forEach(button => {
-        button.onclick = () => confirmDelete([Number(button.dataset.deleteHistory)]);
+        button.onclick = () => confirmDelete({ids: [Number(button.dataset.deleteHistory)]});
       });
       get("historyList").querySelectorAll("[data-open-history]").forEach(button => {
         button.onclick = async () => {
@@ -90,6 +114,7 @@ function createDownloadHistoryView({ fetchJson, showDialog }) {
           }
         };
       });
+      get("historyPagination").replaceChildren();
       if (data.pages > 1) {
         get("historyPagination").innerHTML = `<button type="button" data-history-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button><span>${page} / ${data.pages}</span><button type="button" data-history-page="${page + 1}" ${page >= data.pages ? "disabled" : ""}>下一页</button>`;
         get("historyPagination").querySelectorAll("[data-history-page]").forEach(button => {
@@ -98,6 +123,9 @@ function createDownloadHistoryView({ fetchJson, showDialog }) {
       }
     } catch (error) {
       if (current !== generation) return;
+      rows = [];
+      latestId = null;
+      get("historyPagination").replaceChildren();
       get("historyStatus").textContent = error.message || "无法读取下载历史";
       get("historyList").innerHTML = '<p class="error-state">读取失败，可点击刷新重试。</p>';
     } finally {
@@ -105,13 +133,16 @@ function createDownloadHistoryView({ fetchJson, showDialog }) {
     }
   }
 
-  function confirmDelete(ids) {
-    if (loading || deleting || (ids !== null && !ids.length)) return;
-    pendingDelete = { ids };
-    get("historyDeleteTitle").textContent = ids === null ? "清空下载历史？" : `删除 ${ids.length} 条记录？`;
+  function confirmDelete(target) {
+    if (loading || deleting || !rows.length) return;
+    const {ids, throughId} = target;
+    if (!ids?.length && !throughId) return;
+    pendingDelete = target;
+    get("historyDeleteTitle").textContent = ids ? `删除 ${ids.length} 条记录？` : "清空全部下载历史？";
     get("historyDeleteText").textContent = "只删除记录，不会删除已下载的文件。删除后无法恢复。";
-    get("historyClearConfirm").textContent = ids === null ? "清空记录" : "删除记录";
+    get("historyClearConfirm").textContent = ids ? "删除记录" : "清空全部历史";
     showDialog(get("historyClearDialog"));
+    get("historyClearCancel").focus();
   }
 
   get("historySelectAll").onchange = () => {
@@ -129,14 +160,15 @@ function createDownloadHistoryView({ fetchJson, showDialog }) {
     query = next;
     load(1);
   };
-  get("historyRefresh").onclick = () => load();
-  get("historyClear").onclick = () => confirmDelete(null);
-  get("historyDeleteSelected").onclick = () => confirmDelete([...selected]);
-  get("historyClearCancel").onclick = () => { pendingDelete = null; get("historyClearDialog").close(); };
+  get("historyRefresh").onclick = refresh;
+  get("historyClear").onclick = () => confirmDelete({throughId: latestId});
+  get("historyDeleteSelected").onclick = () => confirmDelete({ids: [...selected]});
+  get("historyClearCancel").onclick = cancelDelete;
   get("historyClearDialog").addEventListener("cancel", () => { pendingDelete = null; });
   get("historyClearConfirm").onclick = async () => {
     if (deleting || !pendingDelete) return;
-    const { ids } = pendingDelete;
+    const target = pendingDelete;
+    const {ids} = target;
     pendingDelete = null;
     deleting = true;
     get("historyClearDialog").close();
@@ -145,15 +177,18 @@ function createDownloadHistoryView({ fetchJson, showDialog }) {
     loading = false;
     syncControls();
     try {
-      await fetchJson(`/api/library/history/${ids === null ? "clear" : "delete"}`, {
+      const result = await fetchJson(`/api/library/history/${ids ? "delete" : "clear"}`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(ids === null ? { confirm: true } : { confirm: true, ids }),
+        body: JSON.stringify({confirm: true, ...target}),
       });
       dispatchEvent(new Event("moku-download-history-changed"));
-      if (ids === null) selected.clear();
-      else ids.forEach(id => selected.delete(id));
+      if (ids) ids.forEach(id => selected.delete(id));
+      else selected.clear();
       deleting = false;
-      if (!get("historyPage").hidden) await load(ids === null ? 1 : page);
+      if (!get("historyPage").hidden) {
+        const skipped = ids && ids.length - result.deleted;
+        await load(ids ? page : 1, {notice: skipped ? `有 ${skipped} 条记录已更新或移除，已跳过。` : ""});
+      }
     } catch (error) {
       // Re-entry while a mutation is pending skips load(). Refresh its old DOM
       // on failure too, so cleared selections and the error remain consistent.
@@ -178,7 +213,14 @@ function createDownloadHistoryView({ fetchJson, showDialog }) {
       }
       return load();
     },
-    close: () => { generation += 1; controller?.abort(); controller = null; selected.clear(); loading = false; },
-    refresh: () => { if (!get("historyPage").hidden) return load(); },
+    close() {
+      if (pendingDelete) cancelDelete();
+      generation += 1;
+      controller?.abort();
+      controller = null;
+      selected.clear();
+      loading = false;
+    },
+    refresh,
   };
 }

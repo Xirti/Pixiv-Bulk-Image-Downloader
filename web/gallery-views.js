@@ -236,8 +236,8 @@ globalThis.createGalleryEntry = function (views, loads) {
 // A search has a single displayed page. The pending read and its rollback
 // point belong to search-lifecycle, never to the navigation stack.
 globalThis.GalleryPage = class {
-  constructor() {
-    this.open("猫耳", {kind:"tags", value:"猫耳"},
+  constructor(query = "") {
+    this.open(query, {kind:"tags", value:query},
       {mode:"safe", workType:"all", includeAi:false, fuzzy:false, startDate:"", endDate:""});
   }
 

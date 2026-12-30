@@ -43,6 +43,26 @@ globalThis.createDesktopExit = function ({
     return failures;
   }
 
+  async function withProgress(owner, work) {
+    let timer, progress;
+    const cancelled = new Promise(resolve => {
+      timer = setTimeout(() => {
+        progress = document.querySelector("#desktopSaveProgress");
+        owner.dialog = progress;
+        progress.addEventListener("close", () => resolve(null), {once:true});
+        showDialog(progress);
+      }, 400);
+    });
+    try {
+      const result = await Promise.race([work, cancelled]);
+      // A dialog closes immediately, but its close event may still be queued.
+      return progress && !progress.open ? null : result;
+    } finally {
+      clearTimeout(timer);
+      if (progress?.open) progress.close();
+    }
+  }
+
   function confirm(owner, failures) {
     const dialog = document.querySelector("#desktopCloseDialog");
     owner.dialog = dialog;
@@ -70,7 +90,11 @@ globalThis.createDesktopExit = function ({
     try {
       checkActivity(update);
       if (isSearching()) cancelSearch();
-      const failures = await waitForSaves(update);
+      const failures = await (update ? waitForSaves(true) : withProgress(owner, waitForSaves(false)));
+      if (failures === null) {
+        cancel(owner);
+        return null;
+      }
       if (owner !== current) throw Error("退出准备已取消，请重试");
       if (update && failures.size) throw failures.keys().next().value;
       if (failures.size || forms.some(form => form.dirty)) {
@@ -79,8 +103,14 @@ globalThis.createDesktopExit = function ({
         if (owner !== current) return null;
         if (choice === "save" && !failures.size) {
           for (const form of forms) {
-            if (form.dirty && !await form.saveForExit()) throw Error("有设置未保存，请检查设置后重试");
+            if (!form.dirty) continue;
+            const saved = await withProgress(owner, form.saveForExit());
             if (owner !== current) return null;
+            if (saved === null) {
+              cancel(owner);
+              return null;
+            }
+            if (!saved) throw Error("有设置未保存，请检查设置后重试");
           }
           if (forms.some(form => form.dirty)) throw Error("有设置未保存，请检查设置后重试");
         } else if (choice !== "discard") {

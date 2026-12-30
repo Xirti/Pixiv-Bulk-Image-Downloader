@@ -71,7 +71,7 @@ def history_response(history, raw: str) -> tuple[dict, int]:
     except ValueError:
         return {"error": "历史页码或搜索内容无效"}, 400
     try:
-        return history.list(page=page, query=text), 200
+        return history.list(page=page, query=text, include_ids=query.get("includeIds") == "1"), 200
     except (OSError, ValueError, sqlite3.Error):
         return {"error": "无法读取本机下载历史，请检查资料目录"}, 500
 

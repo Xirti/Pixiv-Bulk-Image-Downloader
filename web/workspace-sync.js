@@ -40,7 +40,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
   let pendingBasket = null, recentError = null;
   let recentSequence = 0, recentWriter;
   const pendingRecent = [];
-  let tail = Promise.resolve();
+  let tail = Promise.resolve(), lastWrite = null;
   let observed = new Map(), pageChecks = new Map();
   const edits = new Map(), controllers = new Set();
   const notify = () => onStatus({ready, loading, needsRestore, scope, revision, error: error || recentError, basketError:error, recentError});
@@ -163,6 +163,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
     error = null;
     scheduled = false;
     tail = Promise.resolve();
+    lastWrite = null;
     notify();
   }
 
@@ -282,13 +283,17 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
     }
   }
 
-  function enqueue(operation, reportFailure = false) {
+  function enqueue(operation, {refresh = false, reportFailure = false} = {}) {
     const token = epoch;
     const result = tail.then(() => token === epoch ? operation(token) : false);
     tail = result.catch(reason => {
       if (reportFailure && token === epoch) { recentError = reason; notify(); }
       else fail(reason, token);
     });
+    if (!refresh) {
+      const write = lastWrite = tail;
+      write.then(() => { if (lastWrite === write) lastWrite = null; });
+    }
     return reportFailure ? result : tail;
   }
 
@@ -302,7 +307,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
       recentWriter ||= globalThis.crypto?.randomUUID?.() || [Date.now().toString(36), Math.random().toString(36).slice(2).padEnd(14,"0")].join("-");
       pendingRecent.push({authorization, body:{...structuredClone(change), scope, writer:recentWriter, sequence:++recentSequence}});
       await flushRecent(token);
-    }, true);
+    }, {reportFailure: true});
   }
 
   async function flushRecent(token) {
@@ -334,12 +339,12 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
     if (await load(token) && edits.size) await save(token);
   }
 
-  function restore() { return enqueue(restoreAndSave); }
+  function restore() { return enqueue(restoreAndSave, {refresh: true}); }
 
   function retry() {
     const basket = ready ? scheduleSave() : restore();
     if (!recentError && !pendingRecent.length) return basket;
-    return enqueue(async token => { if (ready) await flushRecent(token); }, true).catch(()=>{});
+    return enqueue(async token => { if (ready) await flushRecent(token); }, {reportFailure: true}).catch(()=>{});
   }
 
   return {
@@ -374,7 +379,13 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
       let current;
       let retried=false;
       do {
-        current = tail;
+        // A plain refresh cannot lose data. Keep waiting for queued mutations,
+        // including edits restored from an interrupted write. Updates require both.
+        current = requireRead ? tail : lastWrite;
+        if (!current) {
+          if (!edits.size && !pendingBasket && !pendingRecent.length) break;
+          current = tail;
+        }
         await current;
         if (current===tail && retryOnce && !retried && ((edits.size && !error?.basketCapacity) || pendingRecent.length)) {
           retried=true;

@@ -193,13 +193,22 @@ globalThis.createPixivDisplaySettings = function ({root,request,session,reconcil
   };
 };
 
-globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,clearCache,webSearch}) {
+globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,clearCache,webSearch,source}) {
   const fields=[...root.querySelectorAll("[data-setting]")],dirty=new Map();
+  // Capture static labels before the preset editor adds user names and examples.
+  const searchLabels=new Map();
+  for(const row of root.querySelectorAll(".settings-item")){
+    const labels=[...row.querySelectorAll(".settings-copy > b, .settings-copy > small, button, a")]
+      .filter(label=>!label.closest('[role="status"], [data-naming-form]'))
+      .map(label=>label.textContent);
+    searchLabels.set(row,[row.getAttribute("aria-label") || "",...labels]);
+  }
   const namingField=fields.find(field=>field.dataset.setting==="downloadNaming");
   let namingStamp, displayedNamingStamp;
   const naming=namingField && downloadNaming.editor(namingField,()=>edited(namingField),()=>{
     if(!dirty.has("downloadNaming"))showSavedNaming();
-  });
+    draftChanged();
+  },draftChanged);
   function showSavedNaming(){
     naming.update(saved.downloadNaming);
     displayedNamingStamp=namingStamp;
@@ -215,17 +224,25 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
   let saving=null,clearing=false,lastProgress={},saved=null,preferencesLoaded=false;
   let revision=0;
   const search=root.querySelector('[data-settings-search]'),heading=root.querySelector('[data-settings-heading]');
+  const sourcePanel=root.querySelector("[data-source-settings]");
   const categories=[...root.querySelectorAll('[data-settings-category]')],panels=[...root.querySelectorAll('[data-settings-panel]')];
-  let category=root.dataset.settingsCategory || 'general';
+  let category='general';
   function showCategory(){
     const query=search.value.trim().toLocaleLowerCase();let found=false;
+    const matchesText=text=>text.toLocaleLowerCase().includes(query);
+    const matchesRow=row=>searchLabels.get(row).some(matchesText);
     for(const panel of panels){
+      const title=categories.find(button=>button.dataset.settingsCategory===panel.dataset.settingsPanel);
+      const wholePanel=!query || matchesText(title.textContent);
       let matches=false;
       for(const group of panel.querySelectorAll('.settings-group')){
         let visible=false;
         const support=[...group.querySelectorAll('[data-settings-support]')];
-        const supportMatches=Boolean(query) && support.some(row=>row.textContent.toLocaleLowerCase().includes(query));
-        for(const row of group.querySelectorAll('.settings-item:not([data-settings-support])')){row.hidden=Boolean(query) && !supportMatches && !row.textContent.toLocaleLowerCase().includes(query);visible ||= !row.hidden;}
+        const wholeGroup=wholePanel || matchesText(group.querySelector("h3")?.textContent || "") || support.some(matchesRow);
+        for(const row of group.querySelectorAll('.settings-item:not([data-settings-support])')){
+          row.hidden=!wholeGroup && !matchesRow(row);
+          visible ||= !row.hidden;
+        }
         support.forEach(row=>row.hidden=!visible);
         group.hidden=!visible;matches ||= visible;
       }
@@ -237,18 +254,19 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
     root.querySelector('[data-settings-empty]').hidden=found;
   }
   categories.forEach(button=>button.onclick=()=>{
-    category=button.dataset.settingsCategory;root.dataset.settingsCategory=category;search.value='';showCategory();
+    category=button.dataset.settingsCategory;search.value='';showCategory();
     const page=root.closest('.workspace-page');page.scrollTop=Math.min(page.scrollTop,root.offsetTop);
   });
   search.addEventListener('input',showCategory);showCategory();
   let saveVisible=false;
-  const hasDraft=()=>dirty.size>0 || Boolean(webSearch?.dirty);
+  const hasDraft=()=>dirty.size>0 || Boolean(naming?.dirty || webSearch?.dirty || source?.dirty);
   function syncSaveJump(){jump.hidden=saveVisible || !hasDraft();}
   function draftChanged(){
     syncSaveJump();
     if(!saving)status.textContent=hasDraft()?"有未保存的设置":"";
   }
   function syncDependencies(){
+    if(sourcePanel)sourcePanel.inert=Boolean(saving);
     webSearch?.setLocked(!preferencesLoaded || Boolean(saving));
     const automatic=root.querySelector('[data-setting="autoLoadPages"]'),visible=root.querySelector('[data-setting="showLoadButton"]');
     visible.disabled=automatic.disabled || !automatic.checked;
@@ -298,9 +316,6 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
   };
   fields.filter(field=>field!==namingField).forEach(field=>field.addEventListener("input",()=>{
     if(field===saveRoot && folderChoice)folderChoice.edited=true;
-    if(field.dataset.setting==='autoLoadPages' && !field.checked){
-      const visible=root.querySelector('[data-setting="showLoadButton"]');visible.checked=true;edited(visible);
-    }
     edited(field);syncDependencies();
   }));
   browseButton.onclick=async()=>{
@@ -343,6 +358,11 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
     let preferencesSaved=false;
     // A close during the first write also waits for the account check that follows.
     async function commit(){
+      // Join an earlier standalone save before any other request can outlast it.
+      if(source?.dirty){
+        await source.waitForSave();
+        if(current!==revision)return;
+      }
       if(submitted.size){
         const value=await save(changes,submitted.get("downloadNaming")?.stamp);
         if(current!==revision)return;
@@ -350,7 +370,12 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
         preferencesSaved=true;
         update(value);
       }
-      if(webSearch?.dirty)await webSearch.save();
+      if(webSearch?.dirty){
+        await webSearch.save();
+        preferencesSaved=true;
+      }
+      if(current!==revision)return;
+      if(source?.dirty && !await source.save())throw Error("搜图设置未保存，请到「以图找图」查看原因。");
     }
     try{
       saving.promise=commit();
@@ -422,7 +447,7 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
     update, draftChanged,
     waitForSave:()=>saving?.promise,
     get choosingFolder(){return Boolean(folderChoice);},
-    get dirty(){return hasDraft() || Boolean(saving) || Boolean(naming?.dirty);},
+    get dirty(){return hasDraft() || Boolean(saving);},
     saveForExit(){
       if(naming?.dirty && !naming.applyDraft())return false;
       naming?.reset();

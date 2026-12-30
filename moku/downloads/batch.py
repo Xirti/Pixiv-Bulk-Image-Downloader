@@ -183,7 +183,7 @@ def finish_download(
                 "files": [str(file) for file in files],
             })
         receipt = publication_receipt(result, plan.root)
-        history.record(secrets.token_hex(24), rows, receipt=receipt)
+        history.record(secrets.token_hex(24), rows, receipt=receipt, task_id=plan.history_task)
     except Exception:
         HTTP_LOG.warning("文件已保存，但下载历史写入失败")
         result["historyWarning"] = "文件已保存，但下载历史记录失败"

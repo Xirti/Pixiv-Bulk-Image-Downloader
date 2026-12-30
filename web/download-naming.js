@@ -46,7 +46,7 @@ globalThis.downloadNaming = (() => {
     return avoidWindowsDeviceName(parts.join(rule.separator)) + extension;
   }
 
-  function editor(root, changed, cancelled) {
+  function editor(root, changed, cancelled, draftChanged) {
     const list = root.querySelector("[data-naming-presets]");
     const count = root.querySelector("[data-naming-count]");
     const defaultPreset = root.querySelector("[data-naming-default]");
@@ -61,6 +61,13 @@ globalThis.downloadNaming = (() => {
     const message = root.querySelector("[data-naming-message]");
     const remove = root.querySelector("[data-naming-remove]");
     let config = defaults, editing = null;
+    // Hiding a preset must not change its place in the download menu.
+    let visibleOrder = defaults.visible;
+    let chosen = new Set(visibleOrder);
+
+    function visibleFor(defaultId) {
+      return visibleOrder.filter(id => id === defaultId || chosen.has(id));
+    }
     let fields = [], originalDraft = "";
     const fieldButtons = Object.entries(fieldLabels).map(([field, label]) => {
       const button = document.createElement("button");
@@ -72,6 +79,7 @@ globalThis.downloadNaming = (() => {
       button.onclick = () => {
         fields = fields.includes(field) ? fields.filter(value => value !== field) : [...fields, field];
         paintFields();
+        draftChanged?.();
       };
       fieldGroup.append(button);
       return {field, button, order};
@@ -134,8 +142,11 @@ globalThis.downloadNaming = (() => {
         visibility.setAttribute("aria-label", "在下载选项中显示 " + label);
         visibility.checked = config.visible.includes(id);
         visibility.disabled = id === config.defaultId;
-        visibility.onchange = () => apply({...config, visible: visibility.checked
-          ? [...config.visible, id] : config.visible.filter(key => key !== id)});
+        visibility.onchange = () => {
+          if (visibility.checked) chosen.add(id);
+          else chosen.delete(id);
+          apply({...config, visible: visibleFor(config.defaultId)});
+        };
         if (focused?.value === id && focused.type === "checkbox") focusTarget = visibility;
         row.append(copy);
         if (id.startsWith("custom-")) {
@@ -182,7 +193,7 @@ globalThis.downloadNaming = (() => {
 
     defaultPreset.onchange = () => {
       const id = defaultPreset.value;
-      apply({...config, defaultId: id, visible: config.visible.includes(id) ? config.visible : [...config.visible, id]});
+      apply({...config, defaultId: id, visible: visibleFor(id)});
     };
     add.onclick = () => start();
     root.querySelector("[data-naming-cancel]").onclick = () => {
@@ -193,9 +204,12 @@ globalThis.downloadNaming = (() => {
     remove.onclick = () => {
       const {id} = editing;
       end();
+      chosen.delete(id);
+      visibleOrder = visibleOrder.filter(key => key !== id);
       apply({...config, visible: config.visible.filter(key => key !== id), custom: config.custom.filter(row => row.id !== id)});
       defaultPreset.focus();
     };
+    form.oninput = draftChanged;
     for (const control of [separator, date, width]) control.onchange = paintExample;
     function applyDraft() {
       const label = name.value.trim();
@@ -206,6 +220,10 @@ globalThis.downloadNaming = (() => {
       }
       const id = editing.id || "custom-" + crypto.randomUUID().replaceAll("-", "");
       const exists = Boolean(editing.id);
+      if (!exists) {
+        visibleOrder = [...visibleOrder, id];
+        chosen.add(id);
+      }
       const preset = {id, label, rule: ruleFromForm()};
       end();
       apply({...config,
@@ -223,6 +241,9 @@ globalThis.downloadNaming = (() => {
       get dirty() { return editing !== null && draftValue() !== originalDraft; },
       applyDraft,
       update(next) {
+        chosen = new Set(next.visible);
+        const hidden = [...builtins, ...next.custom].map(p => p.id).filter(id => !chosen.has(id));
+        visibleOrder = [...next.visible, ...hidden];
         if (JSON.stringify(config) !== JSON.stringify(next)) {
           config = next;
           render();

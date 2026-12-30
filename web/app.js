@@ -1,4 +1,3 @@
-const galleryPage = new GalleryPage();
 const ARTWORK_DETAIL_TIMEOUT_MS = 60000;
 const normalDetail = new ArtworkDetail();
 let deferredDetail = null;
@@ -177,6 +176,7 @@ const cancelSearchButton = $("#cancelSearch");
 document.documentElement.classList.add("conservative");
 
 const searchInput = $("#tag");
+const galleryPage = new GalleryPage(searchInput.defaultValue);
 const searchKind = $("#searchKind");
 // A dropdown choice survives replacing the whole input. A prefix typed in
 // tag mode applies only to that query.
@@ -261,7 +261,13 @@ $("#endDate").oninput = syncDateInputs;
 syncDateInputs();
 
 function readRecentSearches() {
-  return savedRecentSearches.slice(0, 8);
+  // Older libraries can contain several filter variants of one query.
+  const queries = new Map();
+  for (const {tag, id} of savedRecentSearches) {
+    if (!queries.has(tag)) queries.set(tag, {tag, ids: []});
+    queries.get(tag).ids.push(id);
+  }
+  return [...queries.values()];
 }
 function rememberSearch(tag, filters) {
   const {order,popularityIndex,...criteria}=filters;
@@ -276,34 +282,9 @@ function rememberSearch(tag, filters) {
 
 function restoreSearch(row) {
   if (contextNavigationLocked() || selection.locked) return;
-  const filters = row.filters;
-  $("#tag").value = row.tag;
+  searchInput.value = row.tag;
   syncSearchKind();
-  $("#safety").value = accountSession.logged === true ? filters.mode : "safe";
-  $("#workType").value = filters.workType;
-  $("#includeAi").checked = Boolean(filters.includeAi);
-  $("#fuzzySearch").checked = Boolean(filters.fuzzy);
-  $("#datePreset").value = filters.startDate ? "custom" : "all";
-  $("#startDate").value = filters.startDate || "";
-  $("#endDate").value = filters.endDate || "";
-  syncDateInputs();
   $("#searchForm").requestSubmit();
-}
-
-function recentSearchLabel(row, rows) {
-  const same = rows.filter(other => other.tag === row.tag);
-  if (same.length < 2) return row.tag;
-  const filters = row.filters;
-  const differs = key => same.some(other => other.filters[key] !== filters[key]);
-  const parts = [row.tag];
-  if (differs("workType")) parts.push({all:"全部类型", illustration:"插画", manga:"漫画", ugoira:"动图"}[filters.workType]);
-  if (differs("mode")) parts.push({safe:"全年龄", r18:"R-18", r18g:"R-18G", all:"全部范围"}[filters.mode]);
-  if (differs("includeAi")) parts.push(filters.includeAi ? "含 AI" : "不含 AI");
-  if (differs("fuzzy")) parts.push(filters.fuzzy ? "模糊" : "精确");
-  if (differs("startDate") || differs("endDate")) {
-    parts.push(filters.startDate ? [filters.startDate, filters.endDate].join(" 至 ") : "不限时间");
-  }
-  return parts.join(" · ");
 }
 
 function renderRecentSearches() {
@@ -312,7 +293,7 @@ function renderRecentSearches() {
   const rows = readRecentSearches();
   holder.hidden = !rows.length;
   holder.innerHTML = '<span class="recent-search-heading"><span>最近搜索</span><button type="button" class="recent-search-clear" data-recent-clear title="清空最近搜索" aria-label="清空最近搜索"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg></button></span>' + rows.map((row, index) => {
-    const label = recentSearchLabel(row, rows);
+    const label = row.tag;
     return `<span class="recent-search-chip"><button type="button" data-recent-search="${index}" title="${esc(label)}"><span class="recent-search-label">${esc(label)}</span></button><button type="button" class="recent-search-remove" data-recent-remove="${index}" aria-label="删除最近搜索：${esc(label)}" title="删除">×</button></span>`;
   }).join("");
   async function removeRecent(button, ids, clear) {
@@ -328,14 +309,14 @@ function renderRecentSearches() {
     }
   }
   const clear = holder.querySelector("[data-recent-clear]");
-  clear.onclick = () => rows.length ? removeRecent(clear, rows.map(row => row.id), true) : undefined;
+  clear.onclick = () => rows.length ? removeRecent(clear, rows.flatMap(row => row.ids), true) : undefined;
   holder.querySelectorAll("[data-recent-search]").forEach(button => {
     button.onclick = () => restoreSearch(rows[Number(button.dataset.recentSearch)]);
   });
   holder.querySelectorAll("[data-recent-remove]").forEach(button => {
     button.onclick = event => {
       event.stopPropagation();
-      return removeRecent(button, [rows[Number(button.dataset.recentRemove)].id], false);
+      return removeRecent(button, rows[Number(button.dataset.recentRemove)].ids, false);
     };
   });
 }
@@ -887,11 +868,11 @@ function syncSearchScopedControls() {
   const resultActionsDisabled = selectionActionsDisabled || !galleryPage.ready || galleryPage.items.length === 0;
   $("#selectAllPage").disabled = resultActionsDisabled;
   $("#clearPageSelection").disabled = resultActionsDisabled;
-  $("#clearSelection").disabled = selectionActionsDisabled || selection.size === 0;
+  $("#clearSelection").disabled = selectionActionsDisabled || !canClearBasket(false);
   $("#openBatch").disabled = selectionActionsDisabled || selection.size === 0;
   $("#batchDownload").disabled = selectionActionsDisabled || selectedPageCount() === 0;
   $("#workspaceRetry").disabled = workspaceSync.loading || pageRefreshPending || selection.locked;
-  $("#basketClear").disabled = contextNavigationLocked() || selection.locked || batchCandidateItems.length === 0;
+  $("#basketClear").disabled = !canClearBasket(true);
   $("#basketDownload").disabled = contextNavigationLocked() || selection.locked || selectedPageCount() === 0;
   searchButton.disabled = selectionActionsDisabled;
   const detailReady = Boolean(
@@ -1110,7 +1091,7 @@ function renderSearchSummary(data, cleanTag) {
 async function search(tag, page = 1, filters = readSearchFilters(), snapshotId = null, {
   searchRoute = null, artistLoad = null, manualRefresh = false, continuePage = false,
   returnTarget = undefined, order = filters.order || "default", preferenceKind = null,
-  recordRecent = page === 1 && !snapshotId && !manualRefresh,
+  recordRecent = false,
 } = {}) {
   if (selection.locked || workspaceSync.loading || (pageRefreshPending && !manualRefresh)) return;
   cancelGalleryPopularity();
@@ -1239,7 +1220,7 @@ async function search(tag, page = 1, filters = readSearchFilters(), snapshotId =
     const restart = error.errorKind === "search_source";
     if (restart) void syncAuthStatus();
     const retry = () => {
-      if (restart) return search(cleanTag, 1, requestedFilters, null, {returnTarget, order, preferenceKind});
+      if (restart) return search(cleanTag, 1, requestedFilters, null, {returnTarget, order, preferenceKind, recordRecent});
       if (!load.intent.direct) return startGalleryLoad({refresh: manualRefresh});
       return search(cleanTag, page, requestedFilters, requestedSnapshotId, {
         searchRoute, manualRefresh, continuePage, returnTarget, order, preferenceKind, recordRecent,
@@ -1418,10 +1399,6 @@ async function openLoginSettings() {
 $("#webSearchLogin").onclick=openLoginSettings;
 const webSearchSetting = createWebSearchSetting({field:$("#webSearch"),status:$("#webSearchStatus"),loginButton:$("#webSearchLogin"),
   request:requestAccount,refresh:syncAuthStatus,onRevision:searchPageCache.setRevision,onEdit:()=>settingsView.draftChanged()});
-settingsView=createAccountSettings({webSearch:webSearchSetting,root:$("[data-account-settings]"),save:(patch,expected)=>cloudControls.savePreferences(patch,expected),
-  syncNow:()=>cloudControls.refresh(),clearCache:()=>cloudControls.clearCache(),
-  browse:chooseSaveFolder,
-  report:announceToast});
 mokuTheme.bindSave(async themeMode => {
   if (accountSession.logged === null) await syncAuthStatus();
   await cloudControls.savePreferences({themeMode});
@@ -1806,7 +1783,7 @@ async function openAccount(view) {
   if(revision===navigationRevision && activeWorkspace==="account")queueNavigationRecord();
 }
 
-const sourceSearchView=createSourceSearch({root:$("#reversePage"),settingsRoot:$("[data-source-settings]"),
+const sourceSearchView=createSourceSearch({onEdit:()=>settingsView.draftChanged(),root:$("#reversePage"),settingsRoot:$("[data-source-settings]"),
   installImages:installImageFallbacks,
   request:fetchJson,escape:esc,changed:queueNavigationRecord,allowed:()=>!contextNavigationLocked(),report:announceToast,
   openArtwork:async id=>{
@@ -1822,6 +1799,10 @@ const sourceSearchView=createSourceSearch({root:$("#reversePage"),settingsRoot:$
   preview:(row,thumb)=>imageViewer.open({item:{id:row.id,source:"saucenao",title:row.title || row.indexName || "来源预览",pages:1,width:0,height:0,thumb:row.thumb,
     pageImages:[{regular:row.thumb,original:"",width:0,height:0}]},preview:thumb,allowOriginal:false}),
 });
+settingsView=createAccountSettings({source:sourceSearchView,webSearch:webSearchSetting,root:$("[data-account-settings]"),save:(patch,expected)=>cloudControls.savePreferences(patch,expected),
+  syncNow:()=>cloudControls.refresh(),clearCache:()=>cloudControls.clearCache(),
+  browse:chooseSaveFolder,
+  report:announceToast});
 const libraryPages = createLibraryPages({
   history:historyView, account:accountView, discovery:discoveryView, reverse:sourceSearchView,
   openHistory:history => openLibrary("history", {restoring:true, history}),
@@ -2534,7 +2515,7 @@ const desktopExit = createDesktopExit({
     浏览顺序: browseOptions, 界面主题: mokuTheme, 预览尺寸: imageViewer,
     程序设置: settingsView, "Pixiv 浏览设置": pixivDisplayView, 搜图设置: sourceSearchView, 请求模式: requestPolicy, 更新设置: appUpdates,
   },
-  forms: [settingsView, sourceSearchView],
+  forms: [settingsView],
   showDialog: showAppDialog, report: message => showTaskDock("暂时无法退出", message, 5000),
 });
 const {prepare: prepareDesktopExit, cancel: cancelDesktopExit} = desktopExit;
@@ -3279,16 +3260,34 @@ $("#basketDownload").onclick = () => {
   if (contextNavigationLocked() || selectedPageCount() === 0) return;
   showBatchDetail();
 };
-$("#basketClear").onclick = () => {
-  if (contextNavigationLocked() || selection.locked || !batchCandidateItems.length) return;
+function canClearBasket(inBasket) {
+  // The picker keeps unchecked cards available for reselection.
+  return !contextNavigationLocked() && !selection.locked && (inBasket ? batchCandidateItems.length : selection.size) > 0;
+}
+function askClearBasket() {
+  const inBasket = basketPageOpen();
+  if (!canClearBasket(inBasket)) return;
+  const scope = inBasket && batchCandidateItems.length > selection.size
+    ? `篮中共 ${batchCandidateItems.length} 件作品，未勾选的作品也会移除。当前已选 ${selectedPageCount()} 张图片。`
+    : `将取消全部 ${selection.size} 件作品（共 ${selectedPageCount()} 张图片）的选择，包括其他页面选中的作品。`;
+  $("#basketClearText").textContent = scope + "已下载的文件和下载历史会保留。";
   showAppDialog($("#basketClearDialog"));
-};
+  $("#basketClearCancel").focus();
+}
+$("#basketClear").onclick = askClearBasket;
+$("#clearSelection").onclick = askClearBasket;
 $("#basketClearCancel").onclick = () => $("#basketClearDialog").close();
 $("#basketClearConfirm").onclick = () => {
   $("#basketClearDialog").close();
-  if (contextNavigationLocked() || !basketPageOpen()) return;
-  invalidateDetailView({keepNormalRead: activeWorkspace === "download"});
+  const inBasket = basketPageOpen();
+  if (!canClearBasket(inBasket)) return;
+  invalidateDetailView({keepNormalRead: inBasket && activeWorkspace === "download"});
   if (!clearAllSelection()) return;
+  if (!inBasket) {
+    clearDetail();
+    render();
+    return;
+  }
   basketDetail.item = null;
   basketDetailView.reset();
   $("#basketDetailDeck").innerHTML = "";
@@ -3299,13 +3298,6 @@ $("#basketClearConfirm").onclick = () => {
 };
 $("#selectAllPage").onclick = selectAllCurrentPage;
 $("#clearPageSelection").onclick = clearAllCurrentPage;
-$("#clearSelection").onclick = () => {
-  if (selection.locked || searchLifecycle.pending) return;
-  invalidateDetailView();
-  clearAllSelection();
-  clearDetail();
-  render();
-};
 $("#openBatch").onclick = openSelectionBasket;
 
 $("#batchDownload").onclick = async () => {
@@ -3360,7 +3352,7 @@ $("#searchForm").onsubmit = async (event) => {
   if(revision!==navigationRevision)return;
   try{
     galleryEntry.reset();
-    await search(tag,1,filters,null,{returnTarget:null,order:browseOptions.order(kind),preferenceKind:kind});
+    await search(tag,1,filters,null,{returnTarget:null,order:browseOptions.order(kind),preferenceKind:kind,recordRecent:true});
   }catch(error){if(revision===navigationRevision)showSearchFailure("搜索未完成",error,()=>$("#searchForm").requestSubmit());}
 };
 
@@ -3738,6 +3730,7 @@ installHistoryInput({navigate:navigateHistory,canNavigate:()=>!contextNavigation
 
 clearDetail();
 renderRecentSearches();
+$("#tagTitle").textContent = galleryPage.query;
 grid.innerHTML = '<p class="empty-state">尚未搜索</p>';
 syncSearchScopedControls();
 

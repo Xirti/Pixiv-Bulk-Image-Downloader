@@ -10,7 +10,7 @@ Copyright (c) 2026 Aperia
 Copyright (c) 2026 Xirti
 SPDX-License-Identifier: GPL-3.0-only
 
-MOKU v3.0.0 采用 GNU 通用公共许可证第 3 版（仅此版本）。许可全文见 LICENSE。
+从 v3.0.0 起，MOKU 采用 GNU 通用公共许可证第 3 版（仅此版本）。许可全文见 LICENSE。
 本程序按现状提供，在适用法律允许的范围内不作任何担保。
 已按 MIT 许可发布的旧版仍适用原许可。第三方组件保留各自的许可。
 

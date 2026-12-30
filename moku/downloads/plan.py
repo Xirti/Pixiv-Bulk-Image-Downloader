@@ -4,6 +4,7 @@
 """Validate one download request before any detail or image reads."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,6 +15,10 @@ from moku.pixiv_adapter import PixivPolicyError, build_download_context, valid_p
 
 DOWNLOAD_CHUNK_ARTWORKS = 20
 DOWNLOAD_CHUNK_PAGES = 200
+
+
+def valid_download_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{16,96}", value) is not None
 
 
 def normalize_download_options(data: dict) -> dict:
@@ -83,9 +88,17 @@ class DownloadPlan:
     skip_existing: bool
     context: dict[str, str] | None
     naming_rule: NamingRule | None
+    history_task: str | None = None
 
     @classmethod
     def from_request(cls, data: dict, *, batch: bool, default_root: Path) -> DownloadPlan:
+        # The session has already verified a queued request against its saved task.
+        # Direct downloads have no queue entry and cannot share its history key.
+        history_task = data.get("queueId")
+        if "directId" in data:
+            if history_task is not None or not valid_download_id(data["directId"]):
+                raise ValueError("下载任务编号无效")
+            history_task = "direct:" + data["directId"]
         groups = _selection(data, batch)
         options = normalize_download_options(data)
         create_folder = options.get("createFolder", True)
@@ -106,7 +119,7 @@ class DownloadPlan:
         if not root.is_dir():
             raise ValueError("保存根目录不存在或不是文件夹")
         return cls(
-            batch=batch, groups=groups, root=root, context=context,
+            batch=batch, groups=groups, root=root, context=context, history_task=history_task,
             quality=options.get("quality", "original"), ugoira_format=options.get("ugoiraFormat", "source"),
             create_folder=create_folder, group_artworks=options.get("groupArtworks", False),
             skip_existing=options.get("skipExisting", True), naming_rule=options.get("namingRule"),

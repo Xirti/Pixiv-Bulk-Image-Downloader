@@ -328,7 +328,7 @@ globalThis.createDownloadTasks = function ({
 
   async function fetchDownloadResult(request, chunk, task) {
     const body = JSON.stringify({ ...request.body, requestId: chunk.requestId,
-      ...(task.persisted ? {queueId: task.id, scope: workspace.scope} : {}) });
+      ...(task.persisted ? {queueId: task.id, scope: workspace.scope} : {directId: task.id}) });
     let timeoutRetries = 0;
     let cooldownRetries = 0;
     let observeOnly = false;

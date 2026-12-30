@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import secrets
 import threading
 import time
@@ -20,6 +19,7 @@ from moku.downloads.execution import (
     cancel_download_execution, download_execution, download_execution_active, download_migration_guard,
 )
 from moku.downloads.history import DownloadHistory, ReceiptRow, create_receipt_table, receipt_journal_exists
+from moku.downloads.plan import valid_download_id
 from moku.downloads.workspace import WorkspaceStore, queued_download_request
 
 
@@ -76,7 +76,7 @@ def queued_download_result(payload: dict, pages: int) -> dict:
 
 
 def _request_identity(request_id: object, route: str, body: dict, scope: str, receipt_scope: str) -> tuple[str, str, str]:
-    if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,96}", request_id):
+    if not valid_download_id(request_id):
         raise DownloadRequestError("下载任务编号无效")
     normalized = {key: value for key, value in body.items() if key != "requestId"}
     fingerprint = _fingerprint(route, scope, normalized)
