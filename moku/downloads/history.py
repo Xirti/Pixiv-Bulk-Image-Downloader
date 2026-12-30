@@ -32,9 +32,9 @@ def create_receipt_table(connection: sqlite3.Connection) -> None:
 class DownloadHistory:
     """Lazy SQLite store; one atomic record() call per committed request.
 
-    Replaying the same operation/artwork is idempotent. New downloads use new
-    operation IDs. Storage errors propagate so callers can warn without retrying
-    downloads. The limit counts artwork records, not files.
+    A task can publish an artwork in several requests. Its history entry
+    follows the saved pages, while recovery receipts stay per request.
+    Storage errors propagate so callers can warn without retrying downloads.
     """
 
     def __init__(self, path: Path, *, max_records: int = 5000):
@@ -81,40 +81,69 @@ class DownloadHistory:
         finally:
             connection.close()
 
-    def record(self, operation: str, rows: list[dict], *, receipt: ReceiptRow | None = None) -> None:
+    def record(self, operation: str, rows: list[dict], *, receipt: ReceiptRow | None = None,
+               task_id: str | None = None) -> None:
         if not rows and receipt is None:
             return
         if not isinstance(operation, str) or not 1 <= len(operation) <= 128:
             raise ValueError("invalid history operation")
         completed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        values = []
-        for row in rows:
-            artwork_id = str(row["artworkId"])
-            pages, files = row["pages"], row["files"]
-            if not artwork_id.isdigit() or len(artwork_id) > 30:
-                raise ValueError("invalid history artwork")
-            if not pages or len(pages) > 200 or any(type(page) is not int or page < 0 for page in pages):
-                raise ValueError("invalid history pages")
-            if not files or len(files) > 202 or any(not isinstance(file, str) or not file or len(file) > 32768 for file in files):
-                raise ValueError("invalid history files")
-            if row["quality"] not in {"regular", "original"} or row["format"] not in {"source", "gif", "mp4"}:
-                raise ValueError("invalid history format")
-            values.append((
-                operation, completed_at, artwork_id, str(row.get("title") or "")[:1000],
-                str(row.get("artist") or "")[:500], str(row.get("workType") or "illustration")[:30],
-                row["quality"], row["format"], json.dumps(sorted(set(pages))),
-                json.dumps(files, ensure_ascii=False),
-            ))
         with self._lock, self._connection() as connection:
-            if values:
-                connection.executemany("""INSERT OR IGNORE INTO downloads
-                    (operation, completed_at, artwork_id, title, artist, work_type, quality, format, pages, files)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", values)
+            if rows and task_id and not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
+            for row in rows:
+                self._record_artwork(connection, row, completed_at, operation, task_id)
+            if rows:
                 connection.execute("""DELETE FROM downloads WHERE id IN
                     (SELECT id FROM downloads ORDER BY id DESC LIMIT -1 OFFSET ?)""", (self.max_records,))
             if receipt is not None:
                 create_receipt_table(connection)
                 connection.execute("INSERT OR REPLACE INTO completed VALUES (?, ?, ?, ?)", receipt)
+
+    @staticmethod
+    def _record_artwork(connection: sqlite3.Connection, row: dict, completed_at: str,
+                        operation: str, task_id: str | None) -> None:
+        artwork_id = str(row["artworkId"])
+        pages, files = row["pages"], row["files"]
+        if not artwork_id.isdigit() or len(artwork_id) > 30:
+            raise ValueError("invalid history artwork")
+        if not pages or len(pages) > 200 or any(type(page) is not int or page < 0 for page in pages):
+            raise ValueError("invalid history pages")
+        if not files or len(files) > 202 or any(not isinstance(file, str) or not file or len(file) > 32768 for file in files):
+            raise ValueError("invalid history files")
+        if row["quality"] not in {"regular", "original"} or row["format"] not in {"source", "gif", "mp4"}:
+            raise ValueError("invalid history format")
+
+        batch_pages = json.dumps(sorted(set(pages)))
+        append = False
+        if task_id:
+            # Keep the UTC day and actual output settings distinct for statistics.
+            key = f"{task_id}:{completed_at[:10]}:{row['quality']}:{row['format']}"
+            overlap = connection.execute("""SELECT files FROM downloads
+                WHERE operation=? AND artwork_id=? AND EXISTS (
+                    SELECT 1 FROM json_each(pages) WHERE value IN (SELECT value FROM json_each(?))
+                )""", (key, artwork_id, batch_pages)).fetchone()
+            if overlap is None:
+                operation = key
+                append = True
+            elif set(files).issubset(json.loads(overlap["files"])):
+                return  # Replayed batch. A fresh copy keeps its own operation.
+
+        # Both columns are non-empty JSON arrays of scalars. Append the new
+        # batch without decoding old paths. A fresh ID protects it from stale deletes.
+        connection.execute("""INSERT INTO downloads
+            (operation, completed_at, artwork_id, title, artist, work_type, quality, format, pages, files)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(operation, artwork_id) DO UPDATE SET
+                id=excluded.id, completed_at=excluded.completed_at,
+                title=excluded.title, artist=excluded.artist, work_type=excluded.work_type,
+                pages=rtrim(downloads.pages, ']') || ',' || substr(excluded.pages, 2),
+                files=rtrim(downloads.files, ']') || ',' || substr(excluded.files, 2)
+            WHERE ?""", (
+            operation, completed_at, artwork_id, str(row.get("title") or "")[:1000],
+            str(row.get("artist") or "")[:500], str(row.get("workType") or "illustration")[:30],
+            row["quality"], row["format"], batch_pages, json.dumps(files, ensure_ascii=False), append,
+        ))
 
     @contextmanager
     def recovery_journal(self):
@@ -131,7 +160,7 @@ class DownloadHistory:
                     return
                 yield connection
 
-    def list(self, *, page: int = 1, per_page: int = 20, query: str = "") -> dict:
+    def list(self, *, page: int = 1, per_page: int = 20, query: str = "", include_ids: bool = False) -> dict:
         if type(page) is not int or not 1 <= page <= 100000 or type(per_page) is not int or not 1 <= per_page <= 50:
             raise ValueError("invalid history pagination")
         if not isinstance(query, str) or len(query) > 120:
@@ -148,7 +177,14 @@ class DownloadHistory:
                 # keep the count and page rows in the same read snapshot.
                 if not connection.in_transaction:
                     connection.execute("BEGIN")
-                total = connection.execute(f"SELECT COUNT(*) FROM downloads {where}", params).fetchone()[0]
+                if include_ids:
+                    # A selected record missing on this page may have moved to another one.
+                    ids = [row[0] for row in connection.execute(f"SELECT id FROM downloads {where}", params)]
+                    total = len(ids)
+                    if total > per_page:
+                        result["matchingIds"] = ids
+                else:
+                    total = connection.execute(f"SELECT COUNT(*) FROM downloads {where}", params).fetchone()[0]
                 pages = (total + per_page - 1) // per_page
                 page = min(page, max(1, pages))
                 rows = connection.execute(
@@ -156,11 +192,14 @@ class DownloadHistory:
                     (*params, per_page, (page - 1) * per_page),
                 ).fetchall()
                 result.update(total=total, page=page, pages=pages)
+                if rows and not query:
+                    # Bound "clear all" to this snapshot, including on later pages.
+                    result["latestId"] = connection.execute("SELECT MAX(id) FROM downloads").fetchone()[0]
                 result["items"] = [{
                     "id": row["id"], "completedAt": row["completed_at"], "artworkId": row["artwork_id"],
                     "title": row["title"], "artist": row["artist"], "workType": row["work_type"],
                     "quality": row["quality"], "format": row["format"],
-                    "pages": json.loads(row["pages"]), "files": json.loads(row["files"]),
+                    "pages": sorted(json.loads(row["pages"])), "files": json.loads(row["files"]),
                 } for row in rows]
         return result
 
@@ -230,8 +269,10 @@ class DownloadHistory:
                 row = connection.execute("SELECT files FROM downloads WHERE id=?", (row_id,)).fetchone()
                 return json.loads(row[0])[0] if row else None
 
-    def clear(self) -> None:
+    def clear(self, *, through_id: int = 2**63 - 1) -> None:
+        if type(through_id) is not int or not 1 <= through_id <= 2**63 - 1:
+            raise ValueError("invalid history ID")
         with self._lock:
             if self.path.exists():
                 with self._connection() as connection:
-                    connection.execute("DELETE FROM downloads")
+                    connection.execute("DELETE FROM downloads WHERE id <= ?", (through_id,))

@@ -11,7 +11,7 @@ import threading
 from collections.abc import Sequence
 from contextlib import contextmanager, closing
 from pathlib import Path
-from moku.downloads.plan import DOWNLOAD_CHUNK_ARTWORKS, DOWNLOAD_CHUNK_PAGES, normalize_download_options
+from moku.downloads.plan import DOWNLOAD_CHUNK_ARTWORKS, DOWNLOAD_CHUNK_PAGES, normalize_download_options, valid_download_id
 from moku.pixiv_adapter import CONTENT_MODES, CONTENT_RESTRICTIONS, RESTRICTED_CONTENT, valid_pixiv_id
 
 
@@ -59,7 +59,7 @@ def _id(value) -> str:
 
 
 def _request_id(value) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,96}", value):
+    if not valid_download_id(value):
         raise ValueError("invalid task ID")
     return value
 
@@ -569,7 +569,7 @@ class WorkspaceStore:
             if action == "remember":
                 owner = "public" if value["filters"]["mode"] == "safe" else scope
                 entries = [(owner, value, secrets.token_hex(16)),
-                           *(entry for entry in entries if entry[:2] != (owner, value))][:8]
+                           *(entry for entry in entries if entry[0] != owner or entry[1]["tag"] != value["tag"])][:8]
                 self._write_recent(connection, entries)
             else:
                 retained = [entry for entry in entries

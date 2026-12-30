@@ -1,6 +1,6 @@
 "use strict";
 
-globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,changed,openArtwork,preview,openExternal,allowed,installImages=()=>{}}) {
+globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,changed,onEdit,openArtwork,preview,openExternal,allowed,installImages=()=>{}}) {
   const find=selector=>root.querySelector(selector), setting=selector=>settingsRoot.querySelector(selector);
   let file=null, imageUrl="", job=null, busy=false, sequence=0, timer=null, clickTimer=null, polling=null;
   let lastReceipt=null, viewReceipt=null;
@@ -260,21 +260,28 @@ globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,
     if(settingsWrite)return false;
     settingsVersion++;
     const status=setting("[data-source-settings-message]"), controls=settingsRoot.querySelectorAll("button,input,select");
-    controls.forEach(control=>control.disabled=true);status.textContent="正在保存…";
+    controls.forEach(control=>control.disabled=true);
+    status.textContent=action==="save"?"正在保存…":"正在清理…";
     const key=setting("[data-source-key]");
     try{
-      const data={action,mode:setting("[data-source-setting-mode]").value};
-      if(action==="save" && key.value.trim())data.key=key.value.trim();
+      const data={action};
+      if(action==="save"){
+        data.mode=setting("[data-source-setting-mode]").value;
+        if(key.value.trim())data.key=key.value.trim();
+      }
       settingsWrite=action==="clear"?clearCache(data):post("settings",data);
       const saved=await settingsWrite;
       observeCacheEpoch(saved.cacheEpoch);
       if(action!=="clear"){
         configuration=saved;
         settingsLoaded=true;
-        queryModeChosen=false;
-        settingsModeChosen=false;
-        key.value="";
-        showSettings({applyMode:true});
+        if(action==="save"){
+          queryModeChosen=false;
+          settingsModeChosen=false;
+          key.value="";
+        }
+        showSettings({applyMode:!queryModeChosen});
+        onEdit?.();
       }
       render();changed();
       status.textContent=action==="clear"?"搜图结果缓存已清除":action==="reset-guest"?"SauceNAO 登录信息和浏览数据已清除":action==="remove-key"?"API Key 已移除":"搜图设置已保存";
@@ -288,7 +295,11 @@ globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,
   find("[data-source-file]").addEventListener("change",event=>choose(event.target.files[0]));
   find("[data-source-query]").onclick=()=>void search();
   find("[data-source-mode]").addEventListener("change",()=>{queryModeChosen=true;});
-  setting("[data-source-setting-mode]").addEventListener("change",()=>{settingsModeChosen=true;});
+  setting("[data-source-setting-mode]").addEventListener("change",()=>{
+    settingsModeChosen=true;
+    onEdit?.();
+  });
+  setting("[data-source-key]").addEventListener("input",()=>onEdit?.());
   async function login() {
     if(loginPending)return;
     loginPending=true;
@@ -415,7 +426,7 @@ globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,
     },
     get dirty(){return Boolean(setting("[data-source-key]").value.trim()) ||
       settingsModeChosen && setting("[data-source-setting-mode]").value!==configuration.mode;},
-    saveForExit:()=>saveSettings("save"),
+    save:()=>saveSettings("save"),
     setMaskSensitive(enabled){if(maskSensitive===enabled)return;maskSensitive=enabled;revealed.clear();clearTimeout(clickTimer);render();},
     async open(){if(!settingsLoaded)await loadSettings();controls();},loadSettings,
     snapshot:()=>({job,imageUrl,name:find("[data-source-file-name]").textContent,epoch:cacheEpoch,submission:viewReceipt?.id ?? null}),

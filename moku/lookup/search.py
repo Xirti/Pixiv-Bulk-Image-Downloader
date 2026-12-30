@@ -282,7 +282,7 @@ class SourceSearch:
                     self._forget_guest_profile()
                     return self._settings_response(key)
             with self._configuration(read_key=True) as old_key:
-                mode = data.get("mode", self.mode)
+                mode = data.get("mode", self.mode) if action == "save" else self.mode
                 if not isinstance(mode, str) or mode not in {"guest", "key"}:
                     raise SourceSearchError("搜图方式无效")
                 key = "" if action == "remove-key" else data.get("key", old_key)

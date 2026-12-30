@@ -29,8 +29,8 @@
 
 | 类型 | 使用 |
 | --- | --- |
-| **安装版**　`MOKU-Setup-v3.0.0-windows-x64.exe` | 第一次用推荐选这个。按提示安装，从开始菜单打开 MOKU。 |
-| **便携版**　`MOKU-v3.0.0-windows-x64.zip` | 完整解压，打开 `MOKU` 文件夹，双击 `MOKU.exe`。移动时请带上整个文件夹。 |
+| **安装版**　`MOKU-Setup-v3.0.1-windows-x64.exe` | 第一次用推荐选这个。按提示安装，从开始菜单打开 MOKU。 |
+| **便携版**　`MOKU-v3.0.1-windows-x64.zip` | 完整解压，打开 `MOKU` 文件夹，双击 `MOKU.exe`。移动时请带上整个文件夹。 |
 
 - 需要 Windows 10 或 11 的 64 位系统、[Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/) 和能访问 Pixiv 的网络。两个版本都已包含 Python。
 - 已经在用 MOKU？打开「我的账号 → 设置 → 关于与更新」，点「检查更新」。安装版和便携版共用当前 Windows 用户的配置与下载历史。

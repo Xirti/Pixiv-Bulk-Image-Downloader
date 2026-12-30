@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import copy
+from email.utils import parsedate_to_datetime
 import hashlib
+from http.client import IncompleteRead
 import json
 import logging
 import math
@@ -11,6 +13,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -34,19 +37,27 @@ LOG=logging.getLogger("moku.updates")
 
 def select_release(rows, current, channel):
     if not isinstance(rows,list):raise UpdateError("GitHub 版本数据无效")
-    candidates=[]
+    current_key = version_key(current)
+    latest = None
+    candidate = None
     for row in rows:
         if not isinstance(row,dict) or row.get("draft") or channel=="stable" and row.get("prerelease"):continue
         tag=row.get("tag_name","")
         if not isinstance(tag,str):continue
         try:key=version_key(tag)
         except UpdateError:continue  # Unrelated historical tags are not application releases.
-        if key<=version_key(current) or channel=="stable" and key[3]!=3:continue
+        if channel == "stable" and key[3] != 3:
+            continue
+        if latest is not None and key <= latest:
+            continue
+        latest, candidate = key, None
+        if key <= current_key:
+            continue
         assets=row.get("assets")
         if not isinstance(assets,list):continue
-        name=f"MOKU-v{tag.removeprefix('v')}-windows-x64.zip"
+        archive=f"MOKU-v{tag.removeprefix('v')}-windows-x64.zip"
         for asset in assets:
-            if not isinstance(asset,dict) or asset.get("name")!=name:continue
+            if not isinstance(asset,dict) or asset.get("name")!=archive:continue
             url=asset.get("browser_download_url","")
             prefix=f"https://github.com/{REPOSITORY}/releases/download/{tag}/"
             digest=asset.get("digest","")
@@ -61,9 +72,55 @@ def select_release(rows, current, channel):
                     entry=matches[0];address=entry.get("browser_download_url","");length=entry.get("size")
                     if address==prefix+name and type(length) is int and 0<length<=MAX_METADATA:
                         signatures[field]=address
-            candidates.append((key,{"version":tag.removeprefix("v"),"url":url,"size":size,
-                "sha256":digest[7:].lower(),"published":str(row.get("published_at") or "")[:32],**signatures}))
-    return max(candidates,key=lambda item:item[0])[1] if candidates else None
+            candidate = {"version":tag.removeprefix("v"),"url":url,"size":size,
+                "sha256":digest[7:].lower(),"published":str(row.get("published_at") or "")[:32],**signatures}
+            break
+    if latest is None:
+        raise UpdateError("GitHub 没有返回可识别的版本，请稍后重试。")
+    if latest <= current_key:
+        return None
+    if candidate is None:
+        raise UpdateError("发现新版，但 Windows 更新包或校验信息不完整。请稍后重试。")
+    return candidate
+
+
+def _retry_after(value):
+    if not value:
+        return 0
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        return int(value)
+    try:
+        return parsedate_to_datetime(value).timestamp() - time.time()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0  # A malformed header must not prevent the normal retry.
+
+
+def _update_failure(exc):
+    delay = 15 * 60
+    shared = False
+    if isinstance(exc, UpdateError):
+        message = str(exc)
+    elif isinstance(exc, urllib.error.HTTPError):
+        headers = exc.headers or {}
+        retry = _retry_after(headers.get("Retry-After"))
+        limited = exc.code == 429 or (exc.code == 403 and (retry > 0 or headers.get("X-RateLimit-Remaining") == "0"))
+        shared = limited or retry > 0
+        delay = max(delay, retry)
+        if limited:
+            message = "GitHub 限制了请求频率，请稍后再试。"
+            reset = headers.get("X-RateLimit-Reset", "")
+            if re.fullmatch(r"[0-9]{1,10}", reset):
+                delay = max(delay, int(reset) - time.time())
+        else:
+            message = f"GitHub 请求失败（HTTP {exc.code}），请检查代理或稍后重试。"
+        exc.close()
+    elif isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, IncompleteRead)):
+        message = "无法连接 GitHub，请检查网络或系统代理后重试。"
+    elif isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        message = "无法读取 GitHub 返回的版本信息，请稍后重试。"
+    else:
+        message = "更新服务暂不可用，请检查网络和目录权限后重试。"
+    return message, delay, shared
 
 
 class _ReleaseRedirects(urllib.request.HTTPRedirectHandler):
@@ -80,7 +137,7 @@ class AppUpdates:
         self.frozen=bool(getattr(sys,"frozen",False))
         self.install_root=Path(install_root or (Path(sys.executable).parent if self.frozen else PROJECT_ROOT)).resolve()
         self.work=work_root(self.install_root)
-        self.opener=opener or urllib.request.build_opener(_ReleaseRedirects())
+        self.opener=opener
         self.options={"channel":"stable","automatic":False}
         config_error=""
         try:
@@ -90,22 +147,46 @@ class AppUpdates:
             config_error="更新设置读取失败，已暂用手动检查"
         self.state={"phase":"idle","current":__version__,"release":None,"received":0,"error":config_error,"checked":0}
         self.cancel=threading.Event();self.thread=None;self.restarting=False;self.active_downloads=0
-        self.bundle=None;self.timer_stop=threading.Event();self.last_attempt=0;self.allow_restart=False
+        self.bundle=None;self.timer_stop=threading.Event();self.allow_restart=False
         self.helper_process=None;self.helper_status=None
         self.attempt_path=self.path.with_suffix(".last-check")
         self.trust_path=self.path.with_suffix(".trust-state.json")
         self.next_check = time.monotonic()
+        self.check_scope = self.options["channel"]
         try:
-            stamp = float(self.attempt_path.read_text(encoding="ascii"))
-            now = time.time()
-            if not math.isfinite(stamp) or not 0 <= stamp <= now:
-                raise ValueError("update check timestamp outside elapsed wall time")
-            self.last_attempt = stamp
-            self.next_check += max(0, CHECK_INTERVAL_SECONDS - (now - stamp))
+            # Old timestamps recorded attempts, including failed ones. Check afresh.
+            record = self.attempt_path.read_text(encoding="ascii").split()
+            if len(record) == 2 and record[0] in {self.check_scope, "github"}:
+                due = float(record[1])
+                if not math.isfinite(due):
+                    raise ValueError("invalid update check deadline")
+                self.check_scope = record[0]
+                delay = due - time.time()
+                if self.check_scope != "github":
+                    delay = min(CHECK_INTERVAL_SECONDS, delay)
+                self.next_check += max(0, delay)
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as exc:
             LOG.warning("update check timestamp could not be read: %s", exc)
+
+    def _schedule_check(self, retry_delay=None, *, shared=False):
+        now = time.monotonic()
+        if retry_delay is None:
+            delay = CHECK_INTERVAL_SECONDS
+        elif self.check_scope == "github" and self.next_check > now:
+            # A failed manual retry cannot lift an earlier server-wide hold.
+            shared = True
+            delay = max(retry_delay, self.next_check - now)
+        else:
+            delay = retry_delay
+        self.check_scope = "github" if shared else self.options["channel"]
+        self.next_check = now + delay
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.attempt_path.write_text(f"{self.check_scope} {time.time() + delay}", encoding="ascii")
+        except OSError as error:
+            LOG.warning("could not persist next update check: %s", type(error).__name__)
 
     @staticmethod
     def validate_options(raw):
@@ -130,6 +211,8 @@ class AppUpdates:
             temporary=self.path.with_suffix(".tmp");temporary.write_text(json.dumps(options),encoding="utf-8");os.replace(temporary,self.path)
             self.options=options
             if changed:
+                if self.check_scope != "github":
+                    self.next_check = time.monotonic()
                 self.bundle=None;self.state.update(phase="idle",release=None,error="",checked=0)
         return self.snapshot()
 
@@ -153,14 +236,37 @@ class AppUpdates:
 
     def _open(self, url):
         if self.cancel.is_set():raise UpdateError("更新操作已停止")
-        return self.opener.open(urllib.request.Request(url,headers={"User-Agent":"MOKU/"+__version__,"Accept":"application/vnd.github+json"}),timeout=20)
+        # Windows proxy settings can change while the desktop window stays open.
+        opener = self.opener or urllib.request.build_opener(_ReleaseRedirects())
+        request = urllib.request.Request(url, headers={
+            "User-Agent": "MOKU/" + __version__,
+            "Accept": "application/vnd.github+json",
+            "Cache-Control": "no-cache",
+        })
+        return opener.open(request, timeout=20)
+
+    def _read_remote(self, url, limit):
+        # Only replay small, read-only requests. Never resume a partial ZIP here.
+        for attempt in range(2):
+            try:
+                with self._open(url) as response:
+                    return response.read(limit + 1)
+            except urllib.error.HTTPError as error:
+                if attempt or error.code not in {502, 503, 504} or (error.headers or {}).get("Retry-After"):
+                    raise
+                error.close()
+            except (urllib.error.URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+                if attempt or isinstance(getattr(error, "reason", error), ssl.SSLCertVerificationError):
+                    raise
+            if self.cancel.wait(0.5):
+                raise UpdateError("更新操作已停止")
 
     def _authenticate_release(self, release, channel):
         if not {"metadataUrl","signatureUrl"}<=release.keys():
             raise UpdateError("新版缺少发布签名，已停止更新；请等待签名版本")
         raw=[]
         for field in ("metadataUrl","signatureUrl"):
-            with self._open(release[field]) as response:payload=response.read(MAX_METADATA+1)
+            payload = self._read_remote(release[field], MAX_METADATA)
             if len(payload)>MAX_METADATA:raise UpdateError("发布签名元数据过大")
             raw.append(payload)
         metadata=verify_release(*raw,release["version"])
@@ -193,18 +299,18 @@ class AppUpdates:
         job=None
         try:
             if action=="check":
-                with self.lock:
-                    self.last_attempt = time.time()
-                    self.next_check = time.monotonic() + CHECK_INTERVAL_SECONDS
-                self.path.parent.mkdir(parents=True,exist_ok=True)
-                self.attempt_path.write_text(str(self.last_attempt),encoding="ascii")
                 endpoint="/releases/latest" if channel=="stable" else "/releases?per_page=100"
-                with self._open("https://api.github.com/repos/"+REPOSITORY+endpoint) as response:
-                    raw=response.read(4*1024*1024+1)
-                if len(raw)>4*1024*1024:raise UpdateError("GitHub 版本响应过大")
-                rows=json.loads(raw);release=select_release([rows] if channel=="stable" else rows,__version__,channel)
+                limit = 4 * 1024 * 1024
+                raw = self._read_remote("https://api.github.com/repos/"+REPOSITORY+endpoint, limit)
+                if len(raw)>limit:raise UpdateError("GitHub 版本响应过大")
+                rows=json.loads(raw)
+                release=select_release([rows] if channel=="stable" else rows,__version__,channel)
+                self.path.parent.mkdir(parents=True,exist_ok=True)
                 if release:release=self._authenticate_release(release,channel)
-                with self.lock:self.state.update(phase="available" if release else "current",release=release,checked=time.time())
+                checked = time.time()
+                with self.lock:
+                    self._schedule_check()
+                    self.state.update(phase="available" if release else "current",release=release,checked=checked)
                 return
             self.work.mkdir(exist_ok=True)
             if self.work.is_symlink() or getattr(self.work,"is_junction",lambda:False)():raise UpdateError("更新目录不能是链接")
@@ -234,12 +340,17 @@ class AppUpdates:
                 self.bundle = job / "MOKU"
                 self.state.update(phase="ready", error="")
         except Exception as exc:
-            LOG.warning("update %s failed: %s",action,exc)
+            LOG.warning("update %s failed: %s", action, type(exc).__name__)
             if job and job.is_relative_to(self.work) and job.parent==self.work:
                 try:shutil.rmtree(job)
                 except OSError:LOG.warning("update temporary files could not be removed: %s",job)
-            message=str(exc) if isinstance(exc,UpdateError) else "更新服务暂不可用，请检查网络、代理与目录权限后重试"
-            with self.lock:self.state.update(phase="available" if action=="download" else "error",error=message)
+            message, delay, shared = _update_failure(exc)
+            with self.lock:
+                if action == "check":
+                    self._schedule_check(delay, shared=shared)
+                    self.state.update(phase="error",release=None,error=message)
+                else:
+                    self.state.update(phase="available",error=message)
 
     def cancel_download(self):
         with self.lock:

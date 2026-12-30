@@ -3628,8 +3628,10 @@ class Handler(SimpleHTTPRequestHandler):
         if data.get("confirm") is not True:
             return self.send_json({"error": "请确认清空记录（不会删除图片）"}, 400)
         try:
-            DOWNLOAD_HISTORY.clear()
-        except (OSError, ValueError, sqlite3.Error):
+            DOWNLOAD_HISTORY.clear(through_id=data.get("throughId", 2**63 - 1))
+        except ValueError:
+            return self.send_json({"error": "下载历史已变化，请刷新后重试。"}, 400)
+        except (OSError, sqlite3.Error):
             return self.send_json({"error": "无法清空下载历史"}, 500)
         return self.send_json({"ok": True})
 
