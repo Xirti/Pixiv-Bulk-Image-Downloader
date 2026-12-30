@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 # MOKU — Xirti / Aperia
 # Source: https://github.com/Xirti/Pixiv-Bulk-Image-Downloader
 from __future__ import annotations
@@ -22,14 +22,14 @@ from pathlib import Path
 from runtime_identity import named_mutex
 
 if __name__ == "__main__" and getattr(sys, "frozen", False):
-    from installed_app import hold_installation_guard
+    from moku.desktop.installation import hold_installation_guard
     try:
         _installation_guard = hold_installation_guard(maintenance="--uninstall-data" in sys.argv)
     except (OSError, ValueError) as exc:
         ctypes.windll.user32.MessageBoxW(None, str(exc), "MOKU", 0x30)
         raise SystemExit(1)
     if not {"--apply-update", "--recover-update"}.intersection(sys.argv):
-        from update_install import hold_program_guard
+        from moku.updates.install import hold_program_guard
         try:
             _program_guard = hold_program_guard(Path(sys.executable).resolve().parent)
         except (OSError, ValueError) as exc:
@@ -40,7 +40,7 @@ if __name__ == "__main__" and getattr(sys, "frozen", False):
 def verify_startup_integrity() -> None:
     if not getattr(sys, "frozen", False):
         return
-    from release_security import verify_installation
+    from moku.updates.security import verify_installation
     from version import __version__
     try:
         verify_installation(Path(sys.executable).resolve().parent, __version__)
@@ -53,7 +53,7 @@ def verify_startup_integrity() -> None:
 
 if __name__ == "__main__" and "--uninstall-data" in sys.argv:
     verify_startup_integrity()
-    from installed_app import clear_installed_user_data
+    from moku.desktop.installation import clear_installed_user_data
     try:
         clear_installed_user_data(Path(sys.executable).resolve().parent)
     except (OSError, ValueError) as exc:
@@ -64,13 +64,13 @@ if __name__ == "__main__" and "--uninstall-data" in sys.argv:
 
 if __name__ == "__main__" and "--source-guest" in sys.argv:
     verify_startup_integrity()
-    from source_browser import run as run_source_guest
+    from moku.lookup.browser import run as run_source_guest
     run_source_guest()
     raise SystemExit(0)
 
 if __name__ == "__main__" and "--apply-update" in sys.argv:
     verify_startup_integrity()
-    from update_install import run as apply_update
+    from moku.updates.install import run as apply_update
     try:apply_update(sys.argv[sys.argv.index("--apply-update")+1])
     except Exception as exc:
         ctypes.windll.user32.MessageBoxW(None,str(exc),"MOKU 更新未完成",0x10)
@@ -79,7 +79,7 @@ if __name__ == "__main__" and "--apply-update" in sys.argv:
 
 if __name__ == "__main__" and "--recover-update" in sys.argv:
     verify_startup_integrity()
-    from update_install import dispatch_recovery
+    from moku.updates.install import dispatch_recovery
     offset=sys.argv.index("--recover-update")
     try:dispatch_recovery(sys.argv[offset+1:offset+3],
                           helper=sys.executable if getattr(sys,"frozen",False) else None)
@@ -89,7 +89,7 @@ if __name__ == "__main__" and "--recover-update" in sys.argv:
     raise SystemExit(0)
 
 if __name__ == "__main__" and getattr(sys,"frozen",False) and "--update-confirm" not in sys.argv:
-    from update_install import handoff_recovery
+    from moku.updates.install import handoff_recovery
     try:recovering=handoff_recovery(Path(sys.executable).resolve().parent)
     except Exception as exc:
         ctypes.windll.user32.MessageBoxW(None,str(exc),"MOKU 更新恢复",0x30)
@@ -98,7 +98,7 @@ if __name__ == "__main__" and getattr(sys,"frozen",False) and "--update-confirm"
 
 if __name__ == "__main__" and "--pixiv-account-callback" in sys.argv:
     verify_startup_integrity()
-    from account_authorization import deliver_callback
+    from moku.accounts.authorization import deliver_callback
     try:
         deliver_callback(sys.argv[sys.argv.index("--pixiv-account-callback")+1])
     except Exception:
@@ -109,7 +109,7 @@ if __name__ == "__main__":
     verify_startup_integrity()
 
 import server
-from edition_profile import DATA_FOLDER, MUTEX_NAME
+from moku import DATA_FOLDER, MUTEX_NAME
 
 
 LOG = logging.getLogger("moku.app")
@@ -121,7 +121,7 @@ def runtime_resource_root() -> Path:
 
 def writable_data_root() -> Path:
     if getattr(sys, "frozen", False):
-        from installed_app import installed_data_root
+        from moku.desktop.installation import installed_data_root
         return installed_data_root(Path(sys.executable).resolve().parent)
     return Path(__file__).resolve().parent
 
@@ -298,7 +298,7 @@ def _start_webview(
     *,
     on_ready=None,
 ) -> None:
-    from desktop_client import start_desktop
+    from moku.desktop.client import start_desktop
 
     inherited = os.environ.get("WEBVIEW2_USER_DATA_FOLDER")
     inherited_pythonnet_runtime = os.environ.get("PYTHONNET_RUNTIME")
@@ -423,7 +423,7 @@ def run(argv: list[str] | None = None) -> int:
     options, _unknown = parser.parse_known_args(argv)
 
     if options.pixiv_account_callback:
-        from account_authorization import deliver_callback
+        from moku.accounts.authorization import deliver_callback
         try:
             deliver_callback(options.pixiv_account_callback)
             return 0
@@ -493,10 +493,10 @@ def run(argv: list[str] | None = None) -> int:
 
         def finish_startup():
             if options.update_confirm:
-                from update_install import confirm_startup
+                from moku.updates.install import confirm_startup
                 confirm_startup(Path(sys.executable).resolve().parent, options.update_confirm)
             if getattr(sys, "frozen", False):
-                from installed_app import refresh_installed_version
+                from moku.desktop.installation import refresh_installed_version
                 from version import __version__
                 refresh_installed_version(Path(sys.executable).resolve().parent, __version__)
             if owns_backend:

@@ -1,20 +1,42 @@
 // Own local-record synchronization, including unacknowledged edits and account changes.
 globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace, canRestore, onStatus, onScopeChanged, onRecent = () => {},
   getAuthorizationGeneration = () => null}) {
-  const copy = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   const fields = ["context", "resultPage", "archived"];
   const itemFields = ["source", "title", "artist", "pages", "workType", "restriction", "loginOnly", "tags"];
-  const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-  const canonical = rows => rows.map(row => ({
-    id: String(row.id), pages: [...row.pages].sort((a, b) => a - b),
-    context: {...row.context}, resultPage: row.resultPage || 1, archived: Boolean(row.archived),
-    item: {id: String(row.id), source: row.item.source || "pixiv", title: row.item.title, artist: row.item.artist,
-      pages: row.item.pages, workType: row.item.workType, restriction: row.item.restriction,
-      loginOnly: row.item.loginOnly === true || undefined, tags: row.item.tags},
-  }));
-  let ready = false, loading = false, needsRestore = false, initialized = false;
+
+  // Own the mutable fields once. Edits and pending saves can share these snapshots
+  // because a subsequent edit always replaces the row.
+  function snapshot(row) {
+    const id = String(row.id), item = row.item;
+    return {
+      id, pages: [...row.pages].sort((a, b) => a - b),
+      context: {...row.context}, resultPage: row.resultPage || 1, archived: Boolean(row.archived),
+      item: {id, source: item.source || "pixiv", title: item.title, artist: item.artist,
+        pages: item.pages, workType: item.workType, restriction: item.restriction,
+        loginOnly: item.loginOnly === true || undefined, tags: item.tags?.slice()},
+    };
+  }
+
+  function snapshotMap(rows) {
+    const result = new Map();
+    for (const row of rows) {
+      const saved = snapshot(row);
+      result.set(saved.id, saved);
+    }
+    return result;
+  }
+
+  function same(field, left, right) {
+    if (left === right) return true;
+    if (left == null || right == null) return false;
+    if (field === "context") return left.kind === right.kind && left.value === right.value;
+    if (Array.isArray(left)) return left.length === right.length && left.every((value, i) => value === right[i]);
+    return false;
+  }
+
+  let ready = false, loading = false, needsRestore = false;
   let scope = null, revision = 0, epoch = 0, readGeneration = 0, sequence = 0;
-  let applying = false, scheduled = false, recovery = false, error = null;
+  let applying = false, scheduled = false, error = null;
   let pendingBasket = null, recentError = null;
   let recentSequence = 0, recentWriter;
   const pendingRecent = [];
@@ -30,11 +52,15 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
     finally { controllers.delete(controller); }
   }
 
-  function captureEdits() {
-    const current = new Map(canonical(readBasket()).map(row => [row.id, row]));
-    for (const id of new Set([...observed.keys(), ...current.keys()])) {
+  function captureEdits(ids) {
+    const current = snapshotMap(readBasket(ids));
+    for (const id of ids || new Set([...observed.keys(), ...current.keys()])) {
       const before = observed.get(id), after = current.get(id);
-      if (same(before, after)) continue;
+      const changedFields = after && fields.filter(key => !same(key, before?.[key], after[key]));
+      const changedItem = after && itemFields.filter(key => !same(key, before?.item[key], after.item[key]));
+      const pagesChanged = !same("pages", before?.pages, after?.pages);
+      if (!pagesChanged && !changedFields?.length && !changedItem?.length) continue;
+
       const delta = edits.get(id) || {pages: new Map(), fields: new Map(), item: new Map()};
       const number = ++sequence;
       if (!after) {
@@ -44,31 +70,31 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
         delta.fields.clear();
         delta.item.clear();
       } else {
-        delta.seed = copy(after);
-        const oldPages = new Set(before?.pages || []), newPages = new Set(after.pages);
-        for (const page of new Set([...oldPages, ...newPages])) {
-          if (oldPages.has(page) !== newPages.has(page)) delta.pages.set(page, {number, checked: newPages.has(page)});
-        }
-        for (const field of fields) {
-          if (!same(before?.[field], after[field])) {
-            delta.fields.set(field, {number, value: copy(after[field])});
+        delta.seed = after;
+        if (pagesChanged) {
+          const removed = new Set(before?.pages);
+          for (const page of after.pages) {
+            if (!removed.delete(page)) delta.pages.set(page, {number, checked: true});
           }
+          for (const page of removed) delta.pages.set(page, {number, checked: false});
         }
-        for (const field of itemFields) {
-          if (!same(before?.item[field], after.item[field])) {
-            const previous = delta.item.get(field);
-            delta.item.set(field, {number, value: copy(after.item[field]),
-              before: previous ? previous.before : copy(before?.item[field])});
-          }
+        for (const field of changedFields) delta.fields.set(field, {number, value: after[field]});
+        for (const field of changedItem) {
+          const previous = delta.item.get(field);
+          delta.item.set(field, {number, value: after.item[field],
+            before: previous ? previous.before : before?.item[field]});
         }
       }
       edits.set(id, delta);
+      if (after) observed.set(id, after);
+      else observed.delete(id);
     }
-    observed = current;
+    // A full restore can also reorder otherwise identical rows.
+    if (!ids) observed = current;
   }
 
   function mergeEdits(rows) {
-    const merged = new Map(canonical(rows).map(row => [row.id, row]));
+    const merged = snapshotMap(rows);
     for (const [id, delta] of edits) {
       let row = merged.get(id);
       const pages = new Set(row?.pages || []);
@@ -77,26 +103,32 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
       }
       if (!pages.size) { merged.delete(id); continue; }
       const remoteItem = row?.item;
-      row = copy(row || delta.seed);
-      for (const [field, action] of delta.fields) row[field] = copy(action.value);
+      row ??= snapshot(delta.seed);
+      for (const [field, action] of delta.fields) {
+        row[field] = field === "context" ? {...action.value} : action.value;
+      }
       for (const [field, action] of delta.item) {
         // A title refresh must not roll back another window's page count (or
         // restriction). Keep conflicting remote metadata, but apply our pages.
-        if (remoteItem && !same(remoteItem[field], action.before) && !same(remoteItem[field], action.value)) {
+        if (remoteItem && !same(field, remoteItem[field], action.before) && !same(field, remoteItem[field], action.value)) {
           continue;
         }
-        row.item[field] = copy(action.value);
-      }
-      if ([...pages].some(page => page >= row.item.pages)) {
-        throw new Error("作品页数发生冲突，当前选择已保留。请打开作品核验详情后重试保存。");
+        row.item[field] = field === "tags" ? action.value?.slice() : action.value;
       }
       row.pages = [...pages].sort((a, b) => a - b);
+      if (row.pages.at(-1) >= row.item.pages) {
+        throw new Error("作品的图片张数有变化，已保留你的选择。请打开作品详情，核对后再保存。");
+      }
       merged.set(id, row);
     }
     return [...merged.values()];
   }
 
   function acknowledge(number, basket) {
+    if (number === sequence) {
+      edits.clear();
+      return;
+    }
     const saved = new Map(basket.map(row => [row.id, row]));
     for (const [id, delta] of edits) {
       for (const actions of [delta.pages, delta.fields, delta.item]) {
@@ -105,7 +137,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
       // Later edits were made against this successful save, not the older
       // snapshot. Rebase them so a retry does not mistake our own metadata
       // update for a conflicting change from another window.
-      for (const [field, action] of delta.item) action.before = copy(saved.get(id)?.item[field]);
+      for (const [field, action] of delta.item) action.before = saved.get(id)?.item[field];
       if (!delta.pages.size && !delta.fields.size && !delta.item.size) edits.delete(id);
     }
   }
@@ -126,11 +158,9 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
     ready = false;
     loading = true;
     needsRestore = true;
-    initialized = false;
     scope = null;
     revision = 0;
     error = null;
-    recovery = false;
     scheduled = false;
     tail = Promise.resolve();
     notify();
@@ -139,9 +169,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
   function fail(reason, token) {
     if (token !== epoch) return;
     error = reason;
-    recovery = !reason.basketCapacity;
     ready = Boolean(reason.basketCapacity);
-    initialized = true;
     notify();
   }
 
@@ -171,7 +199,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
         if (changedEpoch !== epoch || ready) return false;
         if (rechecked) return load(changedEpoch);
         loading = false;
-        fail(new Error("暂时无法确认 Pixiv 账户，请重试"), changedEpoch);
+        fail(new Error("暂时无法确认 Pixiv 账号，请重试"), changedEpoch);
         return false;
       }
       if (pendingBasket !== null) {
@@ -195,15 +223,13 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
       pageChecks = new Map(Object.entries(data.basketPageChecks || {}));
       applyWorkspace({...data, basket});
       onRecent(data.recent || []);
-      observed = new Map(canonical(readBasket()).map(row => [row.id, row]));
-      if(previousScope !== null && previousScope === data.priorScope){
-        for(const {body} of pendingRecent)if(body.scope === previousScope)body.scope = data.scope;
+      observed = snapshotMap(readBasket());
+      if (previousScope !== null && previousScope === data.priorScope) {
+        for (const {body} of pendingRecent) if (body.scope === previousScope) body.scope = data.scope;
       }
       scope = data.scope;
       revision = data.revision || 0;
-      initialized = true;
       ready = true;
-      recovery = false;
       error = null;
       return true;
     } catch (reason) {
@@ -218,18 +244,28 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
     }
   }
 
-  async function writeBasket({basket, revision, requestId}, owner) {
-    const data = await send("/api/workspace/basket", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({basket, revision, requestId, scope: owner})});
-    return data.revision;
+  async function writeBasket(attempt, owner) {
+    const {basket, revision, requestId} = attempt;
+    try {
+      const data = await send("/api/workspace/basket", {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({basket, revision, requestId, scope: owner})});
+      return data.revision;
+    } catch (reason) {
+      // Only an uncertain outcome needs the exact request replayed on reconnect.
+      if (pendingBasket === attempt && (reason.basketCapacity || reason.basketConflict || reason.status === 400)) {
+        pendingBasket = null;
+      }
+      throw reason;
+    }
   }
 
   async function save(token) {
     try {
-      if (recovery && !await load(token)) return;
+      if (!ready && !await load(token)) return;
       while (token === epoch && ready && edits.size) {
         const number = sequence;
-        const basket = canonical(readBasket());
+        // Edits replace whole rows. This save keeps its exact payload for retries.
+        const basket = [...observed.values()];
         const requestId = [Date.now().toString(36), number.toString(36),
           Math.random().toString(36).slice(2).padEnd(14, "0")].join("-");
         pendingBasket = {basket, revision, number, requestId};
@@ -242,9 +278,6 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
         notify();
       }
     } catch (reason) {
-      if (token === epoch && (reason.basketCapacity || reason.basketConflict || reason.status === 400)) {
-        pendingBasket = null;
-      }
       fail(reason, token);
     }
   }
@@ -267,7 +300,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
       if (authorization !== getAuthorizationGeneration())
         throw new Error("最近搜索尚未就绪或账号已改变，请重试");
       recentWriter ||= globalThis.crypto?.randomUUID?.() || [Date.now().toString(36), Math.random().toString(36).slice(2).padEnd(14,"0")].join("-");
-      pendingRecent.push({authorization, body:{...copy(change), scope, writer:recentWriter, sequence:++recentSequence}});
+      pendingRecent.push({authorization, body:{...structuredClone(change), scope, writer:recentWriter, sequence:++recentSequence}});
       await flushRecent(token);
     }, true);
   }
@@ -289,7 +322,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
   }
 
   function scheduleSave() {
-    if (scheduled || loading || !initialized || !edits.size) return tail;
+    if (scheduled || loading || !edits.size || (!ready && !error)) return tail;
     scheduled = true;
     return enqueue(async token => {
       try { await save(token); }
@@ -304,7 +337,7 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
   function restore() { return enqueue(restoreAndSave); }
 
   function retry() {
-    const basket = recovery || !initialized ? restore() : scheduleSave();
+    const basket = ready ? scheduleSave() : restore();
     if (!recentError && !pendingRecent.length) return basket;
     return enqueue(async token => { if (ready) await flushRecent(token); }, true).catch(()=>{});
   }
@@ -312,8 +345,12 @@ globalThis.createWorkspaceSync = function ({request, readBasket, applyWorkspace,
   return {
     get ready() { return ready; }, get loading() { return loading; }, get scope() { return scope; },
     get needsRestore() { return needsRestore; },
-    get active() { return initialized || loading || needsRestore || scope !== null || edits.size > 0; },
-    changed() { if (!applying) { captureEdits(); return scheduleSave(); } return tail; },
+    get active() { return ready || loading || error !== null || edits.size > 0; },
+    changed(ids) {
+      if (applying) return tail;
+      captureEdits(ids);
+      return scheduleSave();
+    },
     finishBatch(shouldClear, removeDownloaded) {
       // Enter the save queue before the setting resolves. Closing the window
       // must also wait for the save scheduled by the resulting selection edit.

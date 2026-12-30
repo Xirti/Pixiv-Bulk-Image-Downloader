@@ -1,3 +1,7 @@
+function downloadTotalPages(task) {
+  return task.savedCount + task.remainingChunks.reduce((sum, chunk) => sum + chunk.pageCount, 0);
+}
+
 // One owner per window for queue identity, recovery and transfer state.
 // Page controls and timers belong to the caller. This module never reads the DOM.
 globalThis.createDownloadTasks = function ({
@@ -68,65 +72,52 @@ globalThis.createDownloadTasks = function ({
     }
   }
 
-  function planDownloadChunks(groups, maxPages = DOWNLOAD_CHUNK_PAGES) {
-    const chunks = [];
-    let current = [];
-    let pageCount = 0;
-    for (const group of groups) {
-      for (let offset = 0; offset < group.pages.length;) {
-        if (pageCount >= maxPages || current.length >= DOWNLOAD_CHUNK_ARTWORKS) {
-          chunks.push({ groups: current, pageCount });
-          current = [];
-          pageCount = 0;
-        }
-        const part = { ...group, pages: group.pages.slice(offset, offset + maxPages - pageCount) };
-        current.push(part);
-        pageCount += part.pages.length;
-        offset += part.pages.length;
-      }
-    }
-    if (current.length) chunks.push({ groups: current, pageCount });
-    return chunks;
+  function single(item, pages, context, options, mode) {
+    const body = {id: item.id, pages, ...options, context};
+    const taskOptions = {endpoint: "/api/pixiv/download", body};
+    return prepare([{id: item.id, pages, workType: item.workType}], taskOptions, "single", mode);
   }
 
-  function single(item, pages, context, options, mode) {
-    const maxPages = ["illustration", "manga"].includes(item.workType) ? DOWNLOAD_BATCH_IMAGE_PAGES[mode] : 1;
-    const chunks = planDownloadChunks([{id: item.id, pages}], maxPages);
-    const body = {id: item.id, pages, ...options, context};
-    return prepare(chunks, {endpoint: "/api/pixiv/download", body}, "single");
+  function batch(groups, options, mode) {
+    return prepare(groups, options, "batch", mode);
   }
 
   function contextKey(context) {
     return `${context?.kind || "tags"}\u0000${context?.value || ""}`;
   }
 
-  function batch(groups, options, mode) {
+  function planDownloadChunks(groups, mode, singleWork) {
     const buckets = new Map();
     for (const group of groups) {
       const key = contextKey(group.context);
-      if (!buckets.has(key)) buckets.set(key, { context: group.context, groups: [] });
-      buckets.get(key).groups.push(group);
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(group);
     }
-    const planned = [...buckets.values()].flatMap(bucket => {
-      const chunks = [];
-      let images = [];
-      const flushImages = () => {
-        chunks.push(...planDownloadChunks(images, DOWNLOAD_BATCH_IMAGE_PAGES[mode]));
-        images = [];
-      };
-      for (const {id, pages, workType} of bucket.groups) {
-        const group = {id, pages};
-        if (["illustration", "manga"].includes(workType)) {
-          images.push(group);
-        } else {
-          flushImages();
-          chunks.push(...planDownloadChunks([group]));
+
+    const chunks = [];
+    const imageLimit = DOWNLOAD_BATCH_IMAGE_PAGES[mode] ?? DOWNLOAD_CHUNK_PAGES;
+    const isolatedLimit = singleWork ? 1 : DOWNLOAD_CHUNK_PAGES;
+    for (const bucket of buckets.values()) {
+      const context = bucket[0].context || {kind: "tags", value: "原创"};
+      let chunk;
+      for (const {id, pages, workType} of bucket) {
+        // Animations and unknown types never share a request with other works.
+        const image = workType === "illustration" || workType === "manga";
+        const limit = image ? imageLimit : isolatedLimit;
+        for (let offset = 0; offset < pages.length;) {
+          if (!image || !chunk || chunk.pageCount >= limit || chunk.groups.length >= DOWNLOAD_CHUNK_ARTWORKS) {
+            chunk = {context, groups: [], pageCount: 0, requestId: nextDownloadRequestId()};
+            chunks.push(chunk);
+          }
+          const part = pages.slice(offset, offset + limit - chunk.pageCount);
+          chunk.groups.push({id, pages: part});
+          chunk.pageCount += part.length;
+          offset += part.length;
         }
+        if (!image) chunk = null;
       }
-      flushImages();
-      return chunks.map(chunk => ({...chunk, context: bucket.context}));
-    });
-    return prepare(planned, options, "batch");
+    }
+    return chunks;
   }
 
   function selectionKey(groups) {
@@ -149,21 +140,25 @@ globalThis.createDownloadTasks = function ({
       options.createFolder, options.groupArtworks, options.skipExisting]);
   }
 
-  function prepare(chunks, taskOptions, kind) {
-    const selection = kind === "batch" ? selectionKey(chunks.flatMap(chunk => chunk.groups)) : null;
+  function previousNaming(task, options) {
+    const saved = task.kind === "single" ? task.taskOptions.body : task.taskOptions;
+    return downloadNaming.same(saved.namingRule, options.namingRule) ? null : saved;
+  }
+
+  function prepare(groups, taskOptions, kind, mode) {
+    const selection = kind === "batch" ? selectionKey(groups) : null;
     const signature = retrySignature(kind, taskOptions, selection);
-    const origins = new Map();
-    if (kind === "batch") {
-      for (const chunk of chunks) {
-        for (const group of chunk.groups) origins.set(group.id, contextKey(chunk.context));
-      }
-    }
+    let origins;
     for (const task of [...pending.values(), ...unregistered.values()]) {
       if (task.kind !== kind || task.signature !== signature || !task.remainingChunks.length) continue;
-      if (kind === "batch" && task.remainingChunks.some(chunk =>
-        chunk.groups.some(group => origins.get(group.id) !== contextKey(chunk.context)))) continue;
+      if (kind === "batch") {
+        origins ??= new Map(groups.map(group => [group.id, contextKey(group.context)]));
+        if (task.remainingChunks.some(chunk =>
+          chunk.groups.some(group => origins.get(group.id) !== contextKey(chunk.context)))) continue;
+      }
       return task;
     }
+    const chunks = planDownloadChunks(groups, mode, kind === "single");
     return {
       id: nextDownloadRequestId(),
       kind,
@@ -172,7 +167,7 @@ globalThis.createDownloadTasks = function ({
       signature,
       selectionKey: selection,
       authorizationRevision: generation,
-      remainingChunks: chunks.map((chunk) => ({ ...chunk, context: chunk.context || {kind: "tags", value: "原创"}, requestId: nextDownloadRequestId() })),
+      remainingChunks: chunks,
       savedCount: 0,
       fileCount: 0,
       firstSaved: "",
@@ -254,8 +249,8 @@ globalThis.createDownloadTasks = function ({
 
   async function saveDownloadTask(task, expectedTask = null) {
     if (task.transient) return;
-    if (!owns(task)) throw new Error("Pixiv 账户状态已变更，请重新读取任务");
-    if (!workspace.ready && !task.persisted) throw new Error("本机任务尚未同步，请先重试采集篮同步，再开始下载");
+    if (!owns(task)) throw new Error("Pixiv 账号已更改，请重新读取任务");
+    if (!workspace.ready && !task.persisted) throw new Error("请先在采集篮中点「重试同步」，再开始下载。");
     const scope = workspace.scope;
     const {id, revision, savedCount, fileCount, skippedCount, firstSaved} = task;
     const payload = task.pendingCheckpoint
@@ -264,7 +259,7 @@ globalThis.createDownloadTasks = function ({
       : {scope, task: queueRecord(task), updateOnly: Boolean(task.persisted),
           expectedTask: expectedTask ? queueRecord(expectedTask) : undefined};
     const result = await writeTaskState("/api/workspace/task", payload);
-    if (!owns(task) || scope !== workspace.scope) throw new Error("Pixiv 账户状态已变更，请重新读取任务");
+    if (!owns(task) || scope !== workspace.scope) throw new Error("Pixiv 账号已更改，请重新读取任务");
     task.revision = result.task.revision;
     task.persisted = true;
     delete task.pendingCheckpoint;
@@ -318,7 +313,7 @@ globalThis.createDownloadTasks = function ({
     try {
       while (performance.now() < running.cooldownUntil) {
         if (running.pauseRequested) throw paused();
-        if (!owns(task)) throw new Error("Pixiv 账户状态已变更，请重新确认下载");
+        if (!owns(task)) throw new Error("Pixiv 账号已更改，请重新确认下载");
         if (blocked()) throw new Error("Pixiv 要求完成登录或页面验证，请处理后继续任务");
         await new Promise(resolve => setTimeout(resolve, 200));
       }
@@ -339,7 +334,7 @@ globalThis.createDownloadTasks = function ({
     let observeOnly = false;
     while (true) {
       if (!owns(task)) {
-        throw new Error("Pixiv 账户状态已变更，下载已中断，请重新发起");
+        throw new Error("Pixiv 账号已更改，下载已中断，请重新发起");
       }
       let data;
       try {
@@ -373,14 +368,14 @@ globalThis.createDownloadTasks = function ({
       }
       if (data.inactive) {
         if (active.pauseRequested) throw paused();
-        throw new Error("上一下载尝试已结束，请继续重试此批");
+        throw new Error("上一次下载已结束。点「继续」重试这一批。");
       }
       if (!data.pending) {
         const skipped = data.skippedPages ?? 0;
         const savedPages = chunk.pageCount - skipped;
         if (data.ok === false || data.pages !== chunk.pageCount || !Number.isInteger(skipped) || skipped < 0 || savedPages < 0
             || !filesMatchPages(data.saved, savedPages) || !filesMatchPages(data.skippedFiles ?? [], skipped)) {
-          throw new Error("下载回执不完整，请核对文件后重试");
+          throw new Error("下载记录不完整，请检查已保存的文件后重试。");
         }
         return data;
       }
@@ -402,7 +397,7 @@ globalThis.createDownloadTasks = function ({
     onChange();
     while (true) {
       const state = await writeTaskState("/api/workspace/task/migrate", {id: task.id, scope: workspace.scope}, 30000);
-      if (!owns(task)) throw new Error("Pixiv 账户状态已变更，请重新确认下载");
+      if (!owns(task)) throw new Error("Pixiv 账号已更改，请重新确认下载");
       if (state.pending) {
         running.chunk = {requestId: state.requestId};
         if (running.pauseRequested && running.pauseSentForId !== state.requestId) void pause(task.id);
@@ -429,7 +424,7 @@ globalThis.createDownloadTasks = function ({
   async function run(task, reportProgress = () => {}) {
     if (task.unavailable) throw new Error("任务记录不完整，请移除后重新发起下载");
     if (active) throw new Error("已有下载正在运行");
-    if (!owns(task)) throw new Error("Pixiv 账户状态已变更，请重新确认下载");
+    if (!owns(task)) throw new Error("Pixiv 账号已更改，请重新确认下载");
     const running = {task, chunk: null, pauseRequested: false, pauseInFlight: false, startedAt: performance.now()};
     active = running;
     try {
@@ -450,7 +445,7 @@ globalThis.createDownloadTasks = function ({
         } catch (error) {
           if (previousFailure) task.conversionFailure = previousFailure;
           if (!owns(task) || !error.taskCapacity || task.persisted || !await chooseDirect(error)) throw error;
-          if (!owns(task)) throw new Error("Pixiv 账户状态已变更，请重新确认下载");
+          if (!owns(task)) throw new Error("Pixiv 账号已更改，请重新确认下载");
           task.transient = true;
           task.persisted = false;
         }
@@ -469,7 +464,7 @@ globalThis.createDownloadTasks = function ({
           if (running.pauseRequested && !error.taskConflict) throw paused();
           throw error;
         }
-        if (!owns(task)) throw new Error("Pixiv 账户状态已变更，请重新确认下载");
+        if (!owns(task)) throw new Error("Pixiv 账号已更改，请重新确认下载");
         running.chunk = null;
         task.savedCount += data.pages;
         task.fileCount += data.saved.length;
@@ -517,8 +512,28 @@ globalThis.createDownloadTasks = function ({
     }
   }
 
+  // Decide against the original selection, including chunks already saved.
+  // Queue the decision now, while the latest preference is still in flight.
+  async function finishBatch(task, preferences, remove) {
+    if (task.kind !== "batch" || !owns(task)) return;
+    if (!task.selectionKey) {
+      if (preferences.getPreferences().clearBasketAfterDownload) return "unknownSelection";
+      return;
+    }
+    let warning;
+    const decision = preferences.shouldClearBasket().catch(error => {
+      console.warn("Could not confirm basket preference", error);
+      warning = "unknownPreference";
+      return false;
+    });
+    await workspace.finishBatch(decision, () => {
+      if (owns(task)) remove(task.selectionKey);
+    });
+    return warning;
+  }
+
   return {
-    single, batch, selectionKey, run, pause, adjust, remove, owns, restore, reset,
+    single, batch, selectionKey, previousNaming, finishBatch, run, pause, adjust, remove, owns, restore, reset,
     get: id => pending.get(id),
     get pending() { return [...pending.values()]; },
     get busy() { return Boolean(active); },

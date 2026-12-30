@@ -1,6 +1,6 @@
 "use strict";
 
-globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,signedIn,generation,changed,openArtwork,openArtist,choose,selected,canChoose,installImages,attachUgoira,report,autoPrepare,browse,viewed=()=>{},beginFeedVisit=()=>null,backgroundAllowed=()=>true}) {
+globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,signedIn,generation,changed,openArtwork,openArtist,openListPreview,choose,selected,canChoose,installImages,attachUgoira,report,autoPrepare,browse,viewed=()=>{},beginFeedVisit=()=>null,backgroundAllowed=()=>true}) {
   const grid=root.querySelector('[data-discovery-grid]'),message=root.querySelector('[data-discovery-message]'),retryButton=root.querySelector('[data-discovery-retry]');
   const next=root.querySelector('[data-discovery-next]'),previous=root.querySelector('[data-discovery-prev]');
   const update=root.querySelector('[data-discovery-update]');
@@ -43,7 +43,7 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
   const japanDay=milliseconds=>Math.floor((milliseconds+9*3600000)/86400000);
   const rankingWindow=milliseconds=>Math.floor((milliseconds-3*3600000)/86400000);
   const publicationOrder=result=>result.publicationOrder ?? result.created*1000;
-  const interaction=createGalleryInteraction({grid,scrollSurface:root,allowed:()=>active && !pending && allowed(),report,
+  const interaction=createGalleryInteraction({openListPreview,grid,scrollSurface:root,allowed:()=>active && !pending && allowed(),report,
     openArtwork:index=>{const item=rendered?.items[index];if(item)openArtwork(item,{context:{kind:'pid',value:item.id},resultPage:state.page});},openArtist:item=>openArtist(item.userId)});
   const query=(s,extra={})=>'/api/discovery?'+new URLSearchParams({kind:s.kind,scope:s.scope,mode:s.mode,rank:s.rank,offset:s.offset,batch:s.batch,...extra});
   async function readPage(target,extra={}, {signal,accept=result=>result}={}){
@@ -239,11 +239,11 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
         remember(0);return;
       }
       if(pageTarget){
-        error=problem.message || '这一页暂未读取';
+        error=problem.message || '无法加载这一页';
         retryLoad=()=>load({pageTarget});
         return;
       }
-      error=problem.message || '发现暂未读取';
+      error=problem.message || '无法加载发现页';
       state.waiting=true;
       retryLoad=()=>startLoad({refresh:refresh && !refreshRequired.has(key)});
     }finally{if(version===revision && !signal.aborted){pending=false;render();if(!error)prepareNext();}}
@@ -274,7 +274,7 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
       if(visit!==revision)return;
       settingsRetry=options.restore?options:{...target,refresh:options.refresh};
       if(sourceKey(state)!==sourceKey(target)){state={...initial(),...target,waiting:true};data=null;restoreTop=0;}
-      pending=false;error=problem.message || '发现设置暂未读取';retryLoad=()=>open(settingsRetry,true);render();return;
+      pending=false;error=problem.message || '无法读取发现页设置';retryLoad=()=>open(settingsRetry,true);render();return;
     }
     if(visit!==revision)return;
     pending=false;
@@ -322,7 +322,7 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
     if(!refresh && data && state.batch){await applySort('popular');return;}
     controller=new AbortController();const signal=controller.signal,version=++revision,auth=generation(),destination=structuredClone(state);
     if(refresh && !checkpoint)beginSourceRefresh(key);
-    pending=true;sortProgress='正在准备作品元数据…';render();
+    pending=true;sortProgress='正在读取作品信息…';render();
     try{
       // This seed is metadata only. Its default-order images never enter the DOM.
       const seed=await readPage({...destination,offset:0,batch:refresh?checkpoint:destination.batch},refresh && !checkpoint?{refresh:'1',revision:String(version)}:{},{signal});
@@ -340,7 +340,7 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
       if(!refresh && destination.batch && staleHistory(problem)){
         pending=false;return startLoad({refresh:true,restoring});
       }
-      error=problem.message || '作品元数据暂未读取';state.waiting=true;
+      error=problem.message || '无法读取作品信息，请刷新后重试。';state.waiting=true;
       retryLoad=()=>startLoad();
     }
     finally{if(version===revision && !signal.aborted){pending=false;render();}}
@@ -487,7 +487,7 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
     controller?.abort();const operation=controller=new AbortController();
     const signal=operation.signal,version=++revision,auth=generation(),destination=structuredClone(candidate?.state || state);
     if(candidate)updateController=operation;
-    sorting=true;sortProgress='正在准备作品元数据…';error='';retryLoad=null;render();
+    sorting=true;sortProgress='正在读取作品信息…';error='';retryLoad=null;render();
     const parameters={kind:destination.kind,batch:destination.batch,mode:destination.mode,
       index:(candidate?candidate.index:destination.popularityIndex) || '',page:String(page)};
     const progress=value=>{
@@ -527,11 +527,11 @@ globalThis.createDiscoveryPage = function ({root,request,escape:esc,allowed,sign
         return;
       }
       if(pagination){
-        error=problem.message || '排序页暂未读取';
+        error=problem.message || '无法加载排序结果';
         retryLoad=()=>loadPopularity(page,{pagination:true});
         return;
       }
-      error=`${problem.message} · 可重新开启排序重试`;
+      error=`${problem.message} · 请重新选择排序方式`;
       const expired=['cache_miss','source_changed','ranking_changed'].includes(problem.errorKind);
       if(expired){popularViews.delete(sourceKey(state));state.popularityIndex='';}
       if(data && data.popularityIndex!==state.popularityIndex){

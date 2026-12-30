@@ -42,17 +42,17 @@ globalThis.createSelectionStore = function ({maxPages = 1000, onChange = () => {
 
   function remove(ids, forced = false) {
     if (locked && !forced) return reject("locked");
-    let count = 0;
+    const removed = [];
     for (const raw of ids) {
       const id = String(raw), row = records.get(id);
       if (!row) continue;
       pageCount -= row.pages.size;
       records.delete(id);
       if (forced) metadata.delete(id);
-      count += 1;
+      removed.push(id);
     }
-    if (count) onChange();
-    return {accepted: true, count};
+    if (removed.length) onChange(removed);
+    return {accepted: true, count: removed.length};
   }
 
   function remember(item) {
@@ -75,9 +75,34 @@ globalThis.createSelectionStore = function ({maxPages = 1000, onChange = () => {
     setLocked(value) { locked = Boolean(value); },
     has(id) { return records.has(String(id)); },
     pageCountFor(id) { return records.get(String(id))?.pages.size || 0; },
+    selectedPages(id, limit) {
+      const pages = records.get(String(id))?.pages;
+      return pages ? [...pages].filter(page => page < limit).sort((a, b) => a - b) : [];
+    },
+    downloadGroups() {
+      return Array.from(records.values(), ({id, item, pages, context}) => ({
+        id, workType: item.workType, context: {...context}, pages: [...pages].sort((a, b) => a - b),
+      }));
+    },
     isPageSelected(id, page) { return records.get(String(id))?.pages.has(page) || false; },
     get(id) { return snapshot(records.get(String(id))); },
-    snapshot() { return [...records.values()].map(snapshot); },
+    item(id) { return records.get(String(id))?.item; },
+    *items() { for (const row of records.values()) yield row.item; },
+    unarchivedBefore(context, firstPage) {
+      const ids = [];
+      if (firstPage <= 1) return ids;
+      for (const row of records.values()) {
+        if (!row.archived && row.resultPage < firstPage
+            && row.context.kind === context.kind && row.context.value === context.value) {
+          ids.push(row.id);
+        }
+      }
+      return ids;
+    },
+    snapshot(ids) {
+      if (!ids) return Array.from(records.values(), snapshot);
+      return ids.map(id => snapshot(records.get(id))).filter(Boolean);
+    },
     choose(items, origin, {fill = false} = {}) {
       if (locked) return reject("locked");
       const plan = new Map();
@@ -100,7 +125,7 @@ globalThis.createSelectionStore = function ({maxPages = 1000, onChange = () => {
         const pages = !fill && old ? new Set([...old.pages].filter(page => page < count)) : new Set(Array.from({length: count}, (_, page) => page));
         commit(id, rememberMetadata(item, true), pages, origin);
       }
-      if (plan.size) onChange();
+      if (plan.size) onChange([...plan.keys()]);
       return {accepted: true, count: plan.size};
     },
     setPage(item, page, checked, origin) {
@@ -113,50 +138,55 @@ globalThis.createSelectionStore = function ({maxPages = 1000, onChange = () => {
       const pages = new Set([...(previous?.pages || [])].filter(value => value < count));
       if (checked) pages.add(page); else pages.delete(page);
       commit(id, latest, pages, origin);
-      onChange();
+      onChange([id]);
       return {accepted: true};
     },
     remove(ids) { return remove(ids); },
     // Completion owns the download lock. A resumed task may cover only part
     // of today's basket, including just a few pages of a selected work.
     removeDownloaded(groups) {
-      const before = pageCount;
+      const before = pageCount, changed = new Set();
       for (const {id, pages} of groups) {
         const row = records.get(String(id));
         if (!row) continue;
-        for (const page of pages) if (row.pages.delete(page)) pageCount--;
+        for (const page of pages) {
+          if (row.pages.delete(page)) { pageCount--; changed.add(row.id); }
+        }
         if (!row.pages.size) records.delete(row.id);
       }
-      if (pageCount !== before) onChange();
+      if (changed.size) onChange([...changed]);
       return before - pageCount;
     },
     // Revocation must clear old-account choices even while a download is locked.
-    revoke(ids) {
+    revoke(ids = records.keys()) {
       const result = remove(ids, true);
       metadata.clear();
       return result;
     },
-    clear() { return remove([...records.keys()]); },
+    clear() { return remove(records.keys()); },
     archive(ids) {
       if (locked) return reject("locked");
-      let count = 0;
+      const changed = [];
       for (const id of ids) {
         const row = records.get(String(id));
-        if (row && !row.archived) { row.archived = true; count += 1; }
+        if (row && !row.archived) {
+          row.archived = true;
+          changed.push(row.id);
+        }
       }
-      if (count) onChange();
-      return {accepted: true, count};
+      if (changed.length) onChange(changed);
+      return {accepted: true, count: changed.length};
     },
     remember(item) {
-      const changed = remember(item);
-      if (changed) onChange();
-      return changed;
+      if (!remember(item)) return false;
+      onChange([idOf(item)]);
+      return true;
     },
     rememberMany(items) {
-      let count = 0;
-      for (const item of items) if (remember(item)) count++;
-      if (count) onChange();
-      return count;
+      const changed = [];
+      for (const item of items) if (remember(item)) changed.push(idOf(item));
+      if (changed.length) onChange(changed);
+      return changed.length;
     },
     restore(rows, {allowOverflow = false} = {}) {
       if (locked || !Array.isArray(rows)) return reject("locked");

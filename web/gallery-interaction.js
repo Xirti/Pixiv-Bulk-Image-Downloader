@@ -10,7 +10,7 @@ function mokuPreviewBounds(scrollSurface) {
 }
 
 // Expanding reuses the already decoded thumbnail. It owns no network requests.
-globalThis.createGalleryInteraction = function ({grid, openArtwork, openArtist, allowed, report, scrollSurface=window}) {
+globalThis.createRegularGalleryInteraction = function ({grid, openArtwork, openArtist, allowed, report, scrollSurface=window}) {
   const motion = matchMedia("(prefers-reduced-motion: reduce)");
   const clicks = createCardInteraction({interval:()=>650, single:card=>{toggle(card);scheduleCheck();}, double:open});
   const prepared = new Map();

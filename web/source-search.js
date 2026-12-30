@@ -206,7 +206,7 @@ globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,
     if(!settingsModeChosen)setting("[data-source-setting-mode]").value=configuration.mode;
     setting("[data-source-key-status]").textContent=configuration.keyConfigured?"已安全保存 API Key":"尚未配置 API Key，官网查询可独立登录";
     const states={"signed-in":"上次核对已登录","signed-out":"尚未登录","unknown":"尚未核对"};
-    setting("[data-source-website-state]").textContent=`SauceNAO 官网会话 · ${states[configuration.websiteLogin] || states.unknown}`;
+    setting("[data-source-website-state]").textContent=`SauceNAO · ${states[configuration.websiteLogin] || states.unknown}`;
     if(applyMode)find("[data-source-mode]").value=configuration.mode;
   }
   function loadSettings({refresh=false}={}){
@@ -277,7 +277,7 @@ globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,
         showSettings({applyMode:true});
       }
       render();changed();
-      status.textContent=action==="clear"?"搜图结果缓存已清除":action==="reset-guest"?"游客会话已重置":action==="remove-key"?"API Key 已移除":"搜图设置已保存";
+      status.textContent=action==="clear"?"搜图结果缓存已清除":action==="reset-guest"?"SauceNAO 登录信息和浏览数据已清除":action==="remove-key"?"API Key 已移除":"搜图设置已保存";
       return true;
     }catch(error){status.textContent=error.message;return false;}
     finally{
@@ -294,7 +294,7 @@ globalThis.createSourceSearch = function ({root,settingsRoot,request,escape:esc,
     loginPending=true;
     try {
       const task=await post("login",{});
-      setting("[data-source-settings-message]").textContent="请在官网窗口输入账号、密码并完成验证";
+      setting("[data-source-settings-message]").textContent="请在 SauceNAO 窗口中完成登录和验证";
       for(let remaining=200;remaining>0;remaining--){
         await new Promise(resolve=>setTimeout(resolve,remaining===200?1500:3000));
         const state=await request(`/api/source-search/job?id=${encodeURIComponent(task.id)}`);

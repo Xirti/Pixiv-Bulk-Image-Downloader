@@ -13,7 +13,7 @@ if str(SCRIPT_ROOT) not in sys.path:
 
 from runtime_identity import CODE_GENERATION_FILES, compute_code_generation
 from version import __version__
-from release_security import MANIFEST_SIGNATURE
+from moku.updates.security import MANIFEST_SIGNATURE
 
 SCHEMA_VERSION = 3
 MANIFEST_NAME = "BUILD_MANIFEST.json"
@@ -44,32 +44,32 @@ ALLOWED_TOP_LEVEL_DISTRIBUTION_METADATA = (
 )
 BUILD_INPUT_FILES = (
     *CODE_GENERATION_FILES,
-    "MOKU.spec",
-    "build_hooks/hook-PIL.Image.py",
-    "MOKU.exe.config",
+    "packaging/MOKU.spec",
+    "packaging/hooks/hook-PIL.Image.py",
+    "packaging/MOKU.exe.config",
     "assets/moku-icon.ico",
     "assets/moku-icon.png",
     "requirements.lock",
     "requirements-build.lock",
-    "build-portable.ps1",
-    "build-installer.ps1",
-    "installer/MOKU.iss",
-    "installer/transaction.iss",
-    "make-release.ps1",
-    "sign-release.py",
-    "sign-windows.ps1",
-    "RELEASE_SIGNING.md",
+    "packaging/build-portable.ps1",
+    "packaging/build-installer.ps1",
+    "packaging/MOKU.iss",
+    "packaging/transaction.iss",
+    "packaging/make-release.ps1",
+    "packaging/sign-release.py",
+    "packaging/sign-windows.ps1",
+    "docs/RELEASE_SIGNING.md",
     ".github/workflows/ci.yml",
     "README.md",
-    "NOTICE.md",
-    "USAGE.md",
-    "RELEASE_NOTES.md",
+    "docs/NOTICE.md",
+    "docs/USAGE.md",
+    "docs/RELEASE_NOTES.md",
     "build_manifest.py",
     "release_verification.py",
-    "generate-third-party-licenses.py",
-    "PRIVACY.md",
-    "SECURITY.md",
-    "THIRD_PARTY_NOTICES.md",
+    "packaging/generate-third-party-licenses.py",
+    "docs/PRIVACY.md",
+    "docs/SECURITY.md",
+    "docs/THIRD_PARTY_NOTICES.md",
     "third_party/proxy-tools/LICENSE.txt",
     "third_party/proxy-tools/PROVENANCE.md",
     "third_party/wheels/proxy_tools-0.1.0-py3-none-any.whl",

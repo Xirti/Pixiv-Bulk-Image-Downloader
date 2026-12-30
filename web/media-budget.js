@@ -29,7 +29,7 @@ globalThis.mediaBudget=(()=>{
         image.removeAttribute("src");
       }else{
         forget(image);entry.drop();
-        image.removeAttribute("src");image.remove();
+        image.remove();image.src="";
       }
       bytes-=entry.bytes;
     }

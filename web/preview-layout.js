@@ -1,7 +1,6 @@
 "use strict";
 // Both layouts share cards, decoded nodes, selection and source callbacks.
 (() => {
-  const regularFactory=globalThis.createGalleryInteraction;
   let mode="adaptive";
   let action="expand";
   const owners=new Set();
@@ -117,12 +116,12 @@
     return {mount,reset,clear};
   }
   globalThis.createGalleryInteraction=options=>{
-    const regular=regularFactory(options),natural=adaptive(options);
+    const regular=createRegularGalleryInteraction(options),natural=adaptive(options);
     let rows=[],current=mode;
     const popupClicks=createCardInteraction({interval:()=>650,single:card=>{
       if(!options.allowed())return;
       const index=[...options.grid.querySelectorAll(".gallery-card")].indexOf(card);
-      globalThis.openListPreview(rows[index],card.querySelector(".poster img"));
+      options.openListPreview(rows[index],card.querySelector(".poster img"));
     },double:card=>{
       if(options.allowed())options.openArtwork([...options.grid.querySelectorAll(".gallery-card")].indexOf(card));
     }});
@@ -144,7 +143,7 @@
         if(action!=="popup")return;
         poster.onclick=e=>{
           if(!options.allowed())return;
-          if(e.detail===0){popupClicks.cancel();globalThis.openListPreview(rows[[...options.grid.querySelectorAll(".gallery-card")].indexOf(card)],poster.querySelector("img"));}
+          if(e.detail===0){popupClicks.cancel();options.openListPreview(rows[[...options.grid.querySelectorAll(".gallery-card")].indexOf(card)],poster.querySelector("img"));}
           else popupClicks.click(card);
         };
         const keydown=poster.onkeydown;

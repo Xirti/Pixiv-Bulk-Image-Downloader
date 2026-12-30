@@ -232,5 +232,9 @@ globalThis.downloadNaming = (() => {
     };
   }
 
-  return {defaults, presets: config => [...builtins, ...config.custom], preview, editor};
+  function key(rule) {
+    return rule ? JSON.stringify([rule.fields, rule.separator, rule.dateFormat, rule.pageWidth]) : "";
+  }
+
+  return {defaults, same:(left, right) => key(left) === key(right), presets: config => [...builtins, ...config.custom], preview, editor};
 })();

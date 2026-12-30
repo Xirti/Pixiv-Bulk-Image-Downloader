@@ -2,9 +2,17 @@
 
 // One relationship owner for every card/detail. It never touches download selection or images.
 globalThis.createCloudControls = function ({request,session,login,report,changed,preferencesChanged,official,cachedTags=()=>null,captureAccountCounts=()=>null,cleared=()=>{},prepareAccount=()=>Promise.resolve(),clearStarted=()=>Promise.resolve(),checkUpdates=()=>Promise.resolve({})}) {
-  const defaults={bookmarkDefault:"ask",followDefault:"ask",bookmarkLast:"private",followLast:"private",autoSync:true,syncMinutes:"10",autoRanking:true,autoFollowing:true,autoRecommended:true,saveRoot:"",createFolder:true,clearBasketAfterDownload:true,mediaMemory:"normal",previewLayout:"adaptive",previewAction:"expand",previewSize:"large",sensitiveMask:"both",autoLoadPages:false,orderTags:"default",orderAuthor:"default",orderUid:"default",orderPid:"default",orderRecommended:"default",orderRanking:"default",showLoadButton:true,updateDots:true};
+  const defaults = {
+    bookmarkDefault: "ask", followDefault: "ask", bookmarkLast: "private", followLast: "private",
+    autoSync: true, syncMinutes: "10", autoRanking: true, autoFollowing: true, autoRecommended: true,
+    saveRoot: "", createFolder: true, clearBasketAfterDownload: true,
+    mediaMemory: "normal", previewLayout: "adaptive", previewAction: "expand", previewSize: "large",
+    sensitiveMask: "both", autoLoadPages: false,
+    orderTags: "default", orderAuthor: "default", orderUid: "default", orderPid: "default",
+    orderRecommended: "default", orderRanking: "default", showLoadButton: true, updateDots: true,
+  };
   let prefs={...defaults},states={bookmark:new Map(),follow:new Map()},syncState={},owner=null;
-  let epoch=0,sessionKey="",settingsPromise=null,prefsLoaded=false,hydration=null,hydrationAgain=null,hydratingKey="",timer=null,syncError="";
+  let epoch=0,sessionKey="",settingsPromise=null,prefsLoaded=false,hydration=null,timer=null,syncError="";
   let popup=null,anchor=null,popupVersion=0,checkingDefault=null,syncBusy=false,lastSyncAttempt=0,syncTurn=0;
   let autoNotBefore=0,syncRequest=null,syncJob=null,syncVersion=0;
   let cacheRevision;
@@ -178,51 +186,62 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
     });
     return {works:[...result.bookmark].slice(0,100),authors:[...result.follow].slice(0,100)};
   }
-  async function hydrate(force=false){
-    if(clearing || !session().logged)return;
-    const {works,authors}=visibleTargets();
-    const queryKey=JSON.stringify([works,authors]);
-    if(hydration){
-      if(force || queryKey!==hydratingKey)hydrationAgain={force:force || hydrationAgain?.force || false};
-      return hydration;
+  async function hydrate(force = false) {
+    if (clearing || !session().logged) return;
+    const {works, authors} = visibleTargets();
+    const path = "/api/cloud/state?" + new URLSearchParams({works: works.join(","), authors: authors.join(",")});
+    if (hydration) {
+      hydration.repeat ||= force || path !== hydration.path;
+      return hydration.promise;
     }
-    hydratingKey=queryKey;
-    const revision=epoch,generation=session().generation,syncAtStart=syncVersion;
-    const task=(async()=>{
-      try{
-        const path=`/api/cloud/state?${new URLSearchParams({works:works.join(","),authors:authors.join(",")})}`;
-        let data;
-        try{data=await request(path,{},30000);}
-        catch(error){
-          if(error.errorKind!=="cache_cleared" || !sameEpoch(revision,generation))throw error;
-          data=await request(path,{},30000);
-        }
-        if(!sameEpoch(revision,generation) || data.authorizationGeneration!==generation)return;
-        if(typeof data.clearRevision==="string" && data.clearRevision!==cacheRevision){
-          const changedRevision=cacheRevision!==undefined;
-          cacheRevision=data.clearRevision;
-          if(changedRevision){
-            retireCacheReads();
-            finishCacheClear();
-          }
-        }
-        owner=data.owner;if(syncAtStart===syncVersion)syncState=data.sync;
-        for(const kind of ["bookmark","follow"])for(const [id,state] of Object.entries(data.states[kind])){
-          rememberState(kind,id,state);
-        }
-        paint();notifySettings();
-        return true;
-      }catch(error){
-        if(revision===epoch){syncError=error.message;lastSyncAttempt=Date.now();notifySettings();}
-        return false;
-      }
-    })().finally(()=>{
-      if(hydration!==task)return;
-      hydration=null;const queued=hydrationAgain;hydrationAgain=null;
-      if(queued)return hydrate(queued.force);
+    const job = {path, repeat: false};
+    job.promise = readVisibleState(path).finally(() => {
+      if (hydration !== job) return;
+      hydration = null;
+      if (job.repeat) return hydrate();
     });
-    hydration=task;return task;
+    hydration = job;
+    return job.promise;
   }
+
+  async function readVisibleState(path) {
+    const revision = epoch, generation = session().generation, syncAtStart = syncVersion;
+    try {
+      let data;
+      try {
+        data = await request(path, {}, 30000);
+      } catch (error) {
+        if (error.errorKind !== "cache_cleared" || !sameEpoch(revision, generation)) throw error;
+        data = await request(path, {}, 30000);
+      }
+      if (!sameEpoch(revision, generation) || data.authorizationGeneration !== generation) return;
+      if (typeof data.clearRevision === "string" && data.clearRevision !== cacheRevision) {
+        const changed = cacheRevision !== undefined;
+        cacheRevision = data.clearRevision;
+        if (changed) {
+          retireCacheReads();
+          finishCacheClear();
+        }
+      }
+      owner = data.owner;
+      if (syncAtStart === syncVersion) syncState = data.sync;
+      for (const kind of ["bookmark", "follow"]) {
+        for (const [id, state] of Object.entries(data.states[kind])) rememberState(kind, id, state);
+      }
+      if (prefsLoaded) syncError = "";
+      paint();
+      notifySettings();
+      return true;
+    } catch (error) {
+      if (sameEpoch(revision, generation)) {
+        syncError = error.message;
+        lastSyncAttempt = Date.now();
+        notifySettings();
+      }
+      return false;
+    }
+  }
+
   function schedule(){clearTimeout(timer);timer=setTimeout(()=>{void hydrate();position();},100);}
 
   async function read(kind,id){
@@ -320,7 +339,24 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
   function editor(button,kind,id,state){
     const name=kind==="bookmark"?"收藏":"关注",version=shell(button,`管理${name}`);
     const privacy=state.active?state.privacy:(prefs[kind+"Default"]==="ask"?prefs[kind+"Last"]:prefs[kind+"Default"]);
-    popup.innerHTML=`<strong>${state.active?`管理${name}`:`添加${name}`}</strong><fieldset class="cloud-privacy"><legend>可见范围</legend><label><input type="radio" name="cloudPrivacy" value="private" ${privacy==="private"?"checked":""}>私密</label><label><input type="radio" name="cloudPrivacy" value="public" ${privacy==="public"?"checked":""}>公开</label></fieldset>${kind==="bookmark"?'<label class="cloud-tags-label">收藏标签<input data-cloud-tags placeholder="用分号分隔，可留空" autocomplete="off"></label><div class="cloud-tag-suggestions" aria-label="已有收藏标签"></div>':""}<p class="cloud-error" data-cloud-error role="status"></p><div class="cloud-popover-actions"><button type="button" data-cloud-save>${state.active?"保存修改":`确认${name}`}</button>${state.active?`<button type="button" data-cloud-remove>取消${name}</button>`:""}</div>`;
+    const tags = kind === "bookmark" ? `
+      <label class="cloud-tags-label">收藏标签
+        <input data-cloud-tags placeholder="用分号分隔，可留空" autocomplete="off">
+      </label>
+      <div class="cloud-tag-suggestions" aria-label="已有收藏标签"></div>` : "";
+    popup.innerHTML = `
+      <strong>${state.active ? "管理" : "添加"}${name}</strong>
+      <fieldset class="cloud-privacy">
+        <legend>可见范围</legend>
+        <label><input type="radio" name="cloudPrivacy" value="private" ${privacy === "private" ? "checked" : ""}>私密</label>
+        <label><input type="radio" name="cloudPrivacy" value="public" ${privacy === "public" ? "checked" : ""}>公开</label>
+      </fieldset>
+      ${tags}
+      <p class="cloud-error" data-cloud-error role="status"></p>
+      <div class="cloud-popover-actions">
+        <button type="button" data-cloud-save>${state.active ? "保存修改" : `确认${name}`}</button>
+        ${state.active ? `<button type="button" data-cloud-remove>取消${name}</button>` : ""}
+      </div>`;
     const input=popup.querySelector("[data-cloud-tags]");if(input){input.value=(state.tags || []).join("; ");input.oninput=()=>{input.dataset.edited="true";};}
     if(state.active && !state.privacy)popup.querySelector("[data-cloud-error]").textContent="隐私尚未确认，请选择本次希望使用的范围。";
     if(kind==="bookmark" && state.active && state.tags===null)popup.querySelector("[data-cloud-error]").textContent="标签尚未缓存，未编辑时会保留原标签；提交时核对。";
@@ -460,7 +496,7 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
     let completed=false;
     notifySettings();
     retireCacheReads();
-    hydration=null;hydrationAgain=null;
+    hydration=null;
     paint();
     async function readRevision(){
       const result=await request("/api/cloud/state?works=&authors=",{},30000);
@@ -515,7 +551,7 @@ globalThis.createCloudControls = function ({request,session,login,report,changed
     settingsRevision=-1;
     namingStamp=undefined;
     cacheRevision=undefined;
-    hydration=null;hydrationAgain=null;syncBusy=false;syncRequest=null;syncJob=null;clearing=false;clearJob=null;
+    hydration=null;syncBusy=false;syncRequest=null;syncJob=null;clearing=false;clearJob=null;
     updatesBusy=false;lastUpdateCheck=0;updatesRemaining=false;
     void clearStarted();
     auxiliaryBusy=false;accountPrepared=false;auxiliaryCompleted=0;auxiliaryError="";

@@ -122,6 +122,7 @@ globalThis.createSearchLifecycle = function ({cancelRequest, pages}) {
 
   return {
     begin, cancel, finish, reset, beginSort, cancelSort, prefetch, cancelPrefetch,
+    get pending() { return active !== null; },
     get active() { return active?.task || null; },
     get load() { return active?.task.load || sorting?.task.load; },
     get paging() { return active?.task.page != null ? active.task : sorting?.task; },

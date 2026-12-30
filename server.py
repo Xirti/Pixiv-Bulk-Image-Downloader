@@ -1,11 +1,10 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 # MOKU — Xirti / Aperia
 # Source: https://github.com/Xirti/Pixiv-Bulk-Image-Downloader
 from __future__ import annotations
 
 import json
 import queue
-import copy
 import hashlib
 import hmac
 import http.client
@@ -24,121 +23,127 @@ import secrets
 import sqlite3
 import socket
 import threading
-import weakref
 import winreg
-from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
+from functools import partial
 from io import BytesIO
-from itertools import islice
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from typing import BinaryIO
 
-from auth_store import (
+from moku import library_directory
+from moku.accounts.auth_method import AuthMethod
+from moku.accounts.auth_store import (
     SessionRevision,
     session_revision_path,
     adopt_persistent_session,
     delete_session,
     forget_local_session,
+    read_session,
     session_cookie_header as web_session_cookie_header,
     store_session,
     validate_session_value,
 )
-from folder_picker import select_folder
-from login_context import load_login_context, parse_login_context, save_login_context
-from download_execution import DownloadExecutionBusy, begin_download_publication
-from download_media import image_extension, ugoira_zip_members, verify_download_image, verify_source_frames
-from download_naming import NamingRule, artwork_file_stem
-from download_batch import DownloadGroup, finish_download, select_download
-from download_plan import DownloadPlan
-from download_requests import DownloadRequestError, DownloadRequests
-from download_session import DownloadIdentity, DownloadSession, run_download
-from download_admission import DownloadAdmission
-from http_routes import POST_ROUTES, DESKTOP_AUTH_PATHS
-from file_publish import (
-    PublishedFileOwnership, create_staged_file, owned_staging_batch,
-    publish_staged_files,
+from moku.accounts.authorization import AccountAuthorization
+from moku.accounts.client import AccountError, ACCOUNT_REQUEST_CHECK
+from moku.accounts.cloud_actions import CloudActions, CloudActionError, validate_target, validate_intent
+from moku.accounts.cloud_state import (
+    CloudState, NamingConflictError, ScanConflictError, parse_preference_update,
+)
+from moku.accounts.pages import AccountPages, ACCOUNT_CACHE_ONLY, HomepageIdentity, source_body
+from moku.accounts.web_cloud import WebCloudTransport, WebDisplaySettings
+from moku.desktop.folder_picker import select_folder
+from moku.desktop.login_context import load_login_context, parse_login_context, save_login_context
+from moku.downloads.admission import DownloadAdmission
+from moku.downloads.batch import DownloadGroup, finish_download, publish_download, select_download
+from moku.downloads.catalog import LocalCatalog
+from moku.downloads.execution import DownloadExecutionBusy
+from moku.downloads.history import DownloadHistory
+from moku.downloads.media import (
+    image_extension, ugoira_zip_members, verify_download_image, verify_source_frames,
+)
+from moku.downloads.naming import NamingRule, artwork_file_stem
+from moku.downloads.pipeline import DownloadAhead, consume_downloads, stream_downloads
+from moku.downloads.plan import DownloadPlan
+from moku.downloads.publish import (
+    PublishedFileOwnership, create_staged_file,
     reject_reparse_components, secure_staging_directory,
 )
-from download_pipeline import DownloadAhead, consume_downloads, stream_downloads
-from download_history import DownloadHistory, history_path
-from local_catalog import LocalCatalog
-from workspace_store import BasketRevisionConflict, TaskConflictError, TaskCapacityError, WorkspaceCapacityError, WorkspaceStore, account_scope
-from preview_resources import PreviewBusyError, PreviewCancelledError, PreviewResources
-from read_scope import ReadScopes, read_priority
-from ugoira_export import (
+from moku.downloads.requests import DownloadRequestError, DownloadRequests
+from moku.downloads.session import DownloadIdentity, DownloadSession, run_download
+from moku.downloads.ugoira import (
     MAX_ARCHIVE_BYTES as MAX_UGOIRA_BYTES, MAX_EXPANDED_BYTES as MAX_UGOIRA_TEMP_BYTES,
     UgoiraCancelledError, UgoiraExportError, export_formats, export_ugoira, require_mp4_encoder,
 )
-from request_coordinator import REQUEST_PRIORITY, RequestCoordinator, RequestDeferredError, RequestBlockedError, authentication_recovery
-from browser_transport import BrowserTransport
-from browser_profile import load_browser_profile
-from shared_request_budget import ANIMATION_DOWNLOAD_SECONDS, MAX_DOWNLOAD_SLOTS, SharedRequestBudget, priority_value
-from network_config import normalize_loopback_proxy, StrictLoopbackProxyHandler
-from network_transport import PIXIV_HTTP_CLIENTS, PooledOpener, classify_network_error
-from pixiv_adapter import (
-    ArtworkRatingError, ArtworkVisibilityError, PixivPolicyError, build_download_context,
-    build_search_url, build_ugoira_meta_url, build_user_profile_all_url, build_user_profile_works_url,
-    build_user_search_url, is_allowed_pixiv_url, matches_tag_groups, normalize_detail,
-    normalize_search_item, publication_date, publication_day_upper_bound, publication_timestamp,
-    resolve_web_path, search_response_block, should_retry_status, valid_pixiv_id,
+from moku.downloads.workspace import (
+    BasketRevisionConflict, TaskConflictError, TaskCapacityError, WorkspaceCapacityError,
+    WorkspaceStore, account_scope,
 )
-from search_requests import (
-    MAX_TRACKED_SEARCH_REQUESTS, PENDING_READ_PROMOTIONS, SEARCH_CANCELLED,
+from moku.gallery.app import AppGallery, number as app_number, validate_app_artwork
+from moku.gallery.artists import ArtistService
+from moku.gallery.artwork import ArtworkResources, DetailPublication
+from moku.gallery.discovery import DiscoveryService, DiscoveryInputError, FilteredDiscoveryPage
+from moku.gallery.popularity import PopularityService
+from moku.gallery.previews import PreviewBusyError, PreviewCancelledError, PreviewResources
+from moku.gallery.requests import (
+    MAX_TRACKED_SEARCH_REQUESTS, SEARCH_CANCELLED,
     SEARCH_CANCEL_TOMBSTONE_SECONDS, SEARCH_REQUESTS, SearchCancelledError,
     SearchRequestConflictError, SearchRequestLimitError, cancel_all_search_requests,
-    cancel_search_request, parse_search_request_id, parse_search_snapshot_id, promote_read_request,
+    cancel_search_request, parse_search_snapshot_id, promote_read_request,
     register_search_request, release_search_request, search_request_publication, track_search_request,
 )
-from search_service import SearchDateRange, SearchResultIndex, SearchInputError, SearchPageCache, build_result_page_rows, build_search_tag_groups, parse_search_date_range, parse_search_query, parse_search_tags, prefetch_item_count, resolve_source_modes, result_window_trim_count
+from moku.gallery.search import (
+    ArtworkSearchResult, SearchDateRange, SearchInputError, SearchQuery,
+    parse_search_date_range, parse_search_query, resolve_source_modes, search_artwork_result,
+)
+from moku.gallery.sessions import (
+    AuthorizationRevokedError, SEARCH_PER_PAGE, SEARCH_PREFETCH_AHEAD,
+    SearchSessions,
+)
+from moku.gallery.web import WebSearchPage
+from moku.http_routes import (
+    DESKTOP_AUTH_PATHS, POST_ROUTES, catalog_response, history_response, query_values, statistics_response,
+)
+from moku.lookup.search import SourceSearch, SourceSearchError, MAX_UPLOAD
+from moku.network.browser_profile import load_browser_profile
+from moku.network.browser_transport import BrowserTransport, reject_pixiv_redirect
+from moku.network.budget import (
+    ANIMATION_DOWNLOAD_SECONDS, MAX_DOWNLOAD_SLOTS, SharedRequestBudget, priority_value,
+)
+from moku.network.config import normalize_loopback_proxy, StrictLoopbackProxyHandler
+from moku.network.coordinator import (
+    REQUEST_PRIORITY, RequestCoordinator, RequestDeferredError, RequestBlockedError,
+    authentication_recovery,
+)
+from moku.network.transport import PIXIV_HTTP_CLIENTS, PooledOpener, classify_network_error
+from moku.pixiv_adapter import (
+    ArtworkRatingError, ArtworkVisibilityError, PixivPolicyError, build_download_context,
+    build_ugoira_meta_url, build_user_profile_all_url, build_user_profile_works_url,
+    is_allowed_pixiv_url, normalize_detail, normalize_search_item,
+    CONTENT_MODES, RESTRICTED_CONTENT, bookmark_count, matches_content_mode, profile_work_rows,
+    resolve_web_path, should_retry_status, valid_pixiv_id, validate_web_artwork, web_detail_id,
+)
+from moku.read_scope import ReadScopes, SearchReadPolicy, read_priority
+from moku.updates.manager import AppUpdates, UpdateError
+from runtime_identity import compute_code_generation
 from version import __version__
-
-from runtime_identity import CODE_GENERATION_FILES, compute_code_generation
-from artist_service import ArtistService
-from account_pages import AccountPages, ACCOUNT_CACHE_ONLY, HomepageIdentity, source_body
-from pixiv_adapter import bookmark_count, validate_web_artwork, CONTENT_MODES, RESTRICTED_CONTENT, matches_content_mode, web_detail_id, profile_work_rows
-from discovery_service import DiscoveryService, DiscoveryInputError, FilteredDiscoveryPage
-from popularity_service import PopularityService
-from account_authorization import AccountAuthorization
-from pixiv_account import AccountError, ACCOUNT_REQUEST_CHECK
-from auth_method import AuthMethod
-from pixiv_app_gallery import AppGallery, number as app_number, validate_app_artwork
-from pixiv_read_trace import TRACE_PID, trace_artwork_rows
-from cloud_state import CloudState, NamingConflictError, ScanConflictError, validate_preferences
-from cloud_actions import CloudActions, CloudActionError, validate_target, validate_intent
-from web_cloud import WebCloudTransport, WebDisplaySettings
-from source_search import SourceSearch, SourceSearchError, MAX_UPLOAD
-from app_updates import AppUpdates, UpdateError
 
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
+LIBRARY = library_directory()
 DOWNLOADS = ROOT / "downloads"
 DOWNLOADS.mkdir(exist_ok=True)
-LOGIN_CONTEXT = load_login_context(history_path().with_name("login-context.json"))
-MAX_HISTORY_REQUESTS = 24
-MAX_HISTORY_SECONDS = 45.0
-MAX_USER_SEARCH_REQUESTS = 8
-MAX_USER_SEARCH_SECONDS = 40.0
+LOGIN_CONTEXT = load_login_context(LIBRARY / "login-context.json")
 SEARCH_REMOTE_TIMEOUT_SECONDS = 12.0
 MAX_SEARCH_NETWORK_WORKERS = 4
 SEARCH_NETWORK_POLL_SECONDS = 0.05
-SEARCH_PER_PAGE = 36
-SEARCH_PREFETCH_AHEAD = 3
-SEARCH_KEEP_BEHIND = 6
-MAX_SEARCH_SESSIONS = 12
-SEARCH_SESSION_IDLE_SECONDS = 30 * 60.0
-MAX_HISTORY_SOURCES = 32
-MAX_AUTHOR_RESOLUTION_CACHE = 64
-AUTHOR_RESOLUTION_TTL_SECONDS = 5 * 60.0
-MAX_IMAGE_TOKENS = 4096
-MAX_PIXIV_CACHE_ITEMS = 256
 MAX_ACTIVE_DOWNLOAD_TASKS = 2
 PROTOCOL_VERSION = 5
 APPLICATION_ID = "MOKU.PixivTagGallery"
@@ -153,15 +158,15 @@ FOLDER_PICKER_LOCK = threading.Lock()
 # Single-artwork and batch requests share this process-wide limiter. The HTTP
 # server may create many request threads, but only a small bounded number may
 # consume Pixiv bandwidth and local staging/publish resources at once.
-WORKSPACE_STORE = WorkspaceStore(history_path().with_name("workspace.sqlite3"))
-DOWNLOAD_HISTORY = DownloadHistory(history_path())
-DOWNLOAD_REQUESTS = DownloadRequests(path=history_path().with_name("requests.sqlite3"),
+WORKSPACE_STORE = WorkspaceStore(LIBRARY / "workspace.sqlite3")
+DOWNLOAD_HISTORY = DownloadHistory(LIBRARY / "downloads.sqlite3")
+DOWNLOAD_REQUESTS = DownloadRequests(path=LIBRARY / "requests.sqlite3",
                                      workspace=WORKSPACE_STORE, history=DOWNLOAD_HISTORY)
-LOCAL_CATALOG = LocalCatalog(history_path().with_name("catalog.sqlite3"))
-GUIDE_SEEN_MARKER = history_path().with_name("guide-v1.seen")
-REQUEST_COORDINATOR = RequestCoordinator(history_path().with_name("request-settings.json"), shared=SharedRequestBudget())
-SOURCE_SEARCH = SourceSearch(history_path().with_name("source-search"), proxy=lambda: configured_loopback_proxy())
-APP_UPDATES = AppUpdates(history_path().with_name("app-updates.json"))
+LOCAL_CATALOG = LocalCatalog(LIBRARY / "catalog.sqlite3")
+GUIDE_SEEN_MARKER = LIBRARY / "guide-v1.seen"
+REQUEST_COORDINATOR = RequestCoordinator(LIBRARY / "request-settings.json", shared=SharedRequestBudget())
+SOURCE_SEARCH = SourceSearch(LIBRARY / "source-search", proxy=lambda: configured_loopback_proxy())
+APP_UPDATES = AppUpdates(LIBRARY / "app-updates.json")
 DOWNLOAD_AHEAD = DownloadAhead(capacity=2)
 DOWNLOAD_ADMISSION = DownloadAdmission(
     updates=APP_UPDATES, ahead=DOWNLOAD_AHEAD,
@@ -291,6 +296,10 @@ class LocalThreadingHTTPServer(ThreadingHTTPServer):
         self._closing_downloads = False
         super().__init__(*args, **kwargs)
 
+    def downloading(self) -> bool:
+        with self._download_idle:
+            return bool(self._download_jobs)
+
     @contextmanager
     def download_job(self):
         cancel = threading.Event()
@@ -318,20 +327,7 @@ class LocalThreadingHTTPServer(ThreadingHTTPServer):
 
 PIXIV_HEADERS = {"Referer": "https://www.pixiv.net/", "User-Agent": "Mozilla/5.0 PixivTagGallery/0.1", "Accept-Language": LOGIN_CONTEXT.accept_language}
 MAX_REMOTE_BYTES = 40 * 1024 * 1024
-PIXIV_CACHE: OrderedDict[str, ArtworkDetail] = OrderedDict()
-IMAGE_TOKENS: dict[str, tuple] = {}
-_IMAGE_SOURCE_KEY = secrets.token_bytes(32)
-PIXIV_STATE_LOCK = threading.RLock()
-HISTORY_CACHE: dict[tuple, dict] = {}
-_HISTORY_LOCKS: weakref.WeakValueDictionary[tuple, threading.Lock] = weakref.WeakValueDictionary()
-_HISTORY_LOCKS_GUARD = threading.Lock()
-SEARCH_PAGE_CACHE = SearchPageCache(keep_behind=SEARCH_KEEP_BEHIND, max_sessions=MAX_SEARCH_SESSIONS)
-SEARCH_SESSIONS: OrderedDict[tuple, dict] = OrderedDict()
-SEARCH_SOURCE_OFFSETS: dict[tuple, int] = {}
-SEARCH_SESSION_LOCKS: weakref.WeakValueDictionary[tuple, threading.Lock] = weakref.WeakValueDictionary()
 SEARCH_SESSION_LOCKS_GUARD = threading.RLock()
-AUTHOR_RESOLUTION_CACHE: OrderedDict[str, tuple[float, str, str]] = OrderedDict()
-AUTHOR_RESOLUTION_CACHE_LOCK = threading.Lock()
 AUTHORIZATION_GENERATION = 0
 SHARED_LOGOUT = SessionRevision(session_revision_path())
 SHARED_WEB_SESSION = SessionRevision(SHARED_LOGOUT.path.with_name("pixiv-web-session-revision"),
@@ -342,17 +338,13 @@ LOCAL_WEB_SESSION_REVISION = ""
 LOCAL_APP_SESSION_REVISION = ""
 with SHARED_LOGOUT.guard():
     LOCAL_LOGOUT_REVISION = SHARED_LOGOUT.read()
-    AUTH_METHOD = AuthMethod(history_path().with_name("auth-method.json"))
+    AUTH_METHOD = AuthMethod(LIBRARY / "auth-method.json")
 BROWSING_GENERATION = 0
 OBSERVED_WEB_POLICY = None
 BROWSING_REQUEST_GENERATION = ContextVar("browsing_request_generation", default=None)
 AUTHORIZATION_ACTIVE = False
 UGOIRA_RESOURCES = PreviewResources()
 DETAIL_RESOURCES = PreviewResources(max_bytes=8 * 1024 * 1024, max_loads=32, max_workers=4)
-
-
-class AuthorizationRevokedError(PixivPolicyError):
-    pass
 
 
 def tracked_search_request(request_id: str):
@@ -372,9 +364,12 @@ def assert_read_current(cancel_event: threading.Event | None, generation: int,
             if _observe_web_policy():
                 raise AccountError("settings_pending", "浏览设置正在核对，请稍后刷新。")
     raise_if_search_cancelled(cancel_event)
-    if authorization_epoch is not None:
+    if authorization_epoch is None:
+        current = authorization_generation()
+    else:
         assert_authorization_generation(authorization_epoch)
-    if authorization_generation() != generation:
+        current = authorization_epoch
+    if current != generation:
         raise AuthorizationRevokedError("Pixiv 账号状态已变更，请重新加载")
 
 
@@ -445,14 +440,14 @@ def confirm_web_workspace(generation: int, owner: str) -> None:
         cookie_owner = re.match(r"PHPSESSID=(\d+)_", cookie)
         if cookie_owner and cookie_owner[1] != owner:
             invalidate_web_session(generation)
-            raise AccountError("identity_mismatch", "官网账号与当前会话不一致，请重新登录")
+            raise AccountError("identity_mismatch", "官网当前登录的是另一个账号，请重新登录。")
         if cookie_owner is None:
             try:
                 WORKSPACE_STORE.confirm_web_scope(account_scope(cookie), account_scope(owner))
             except TaskConflictError as error:
                 raise AccountError("revoked", str(error)) from error
             except sqlite3.Error as error:
-                raise AccountError("workspace_unavailable", "暂时无法合并账号本机记录，请重试") from error
+                raise AccountError("workspace_unavailable", "无法合并这个账号在本机的记录，请重试。") from error
 
 
 @contextmanager
@@ -487,7 +482,7 @@ class ArtworkDetail:
     authorization_epoch: int | None = None
     browsing_generation: int = 0
     expires_at: float = 0.0
-    publication: tuple[_DetailPublication, int] | None = None
+    publication: tuple[DetailPublication, int] | None = None
 
     def check_download(self) -> None:
         with SEARCH_SESSION_LOCKS_GUARD:
@@ -513,121 +508,7 @@ class ArtworkDetail:
             yield
 
 
-@dataclass
-class _DetailPublication:
-    last_started: int = 0
-    published: int = 0
-    last_denial: int = 0
-    audience: tuple[str, bool] | None = None
-
-    def __deepcopy__(self, _memo):
-        # Copied detail snapshots still share the artwork's revocation state.
-        return self
-
-    def check_visible(self, revision: int):
-        if revision < self.last_denial:
-            raise ArtworkVisibilityError("作品可见性已更新，请重新打开作品")
-
-
-# Readers and detail snapshots keep their publication alive, including after LRU eviction.
-_DETAIL_PUBLICATIONS = weakref.WeakValueDictionary()
-# Retained lists can outlive both the detail and its last-issued tokens.
-_DETAIL_WITHDRAWALS: OrderedDict[str, _DetailPublication] = OrderedDict()
-
-
-def _claim_detail_publication(artwork_id: str):
-    with PIXIV_STATE_LOCK:
-        owner = _DETAIL_PUBLICATIONS.setdefault(artwork_id, _DetailPublication())
-        owner.last_started += 1
-        return owner, owner.last_started
-
-
-def _withdraw_detail(artwork_id: str, publication: tuple[_DetailPublication, int], *, audience=None):
-    owner, revision = publication
-    with PIXIV_STATE_LOCK:
-        if revision < owner.published:
-            return
-        owner.published = revision
-        if audience is not None and audience == owner.audience:
-            return
-        owner.last_denial = revision
-        owner.audience = audience
-        _DETAIL_WITHDRAWALS[artwork_id] = owner
-        _DETAIL_WITHDRAWALS.move_to_end(artwork_id)
-        if len(_DETAIL_WITHDRAWALS) > MAX_IMAGE_TOKENS:
-            _DETAIL_WITHDRAWALS.popitem(last=False)
-        PIXIV_CACHE.pop(artwork_id, None)
-        for token in [token for token, row in IMAGE_TOKENS.items() if row[1] == artwork_id]:
-            del IMAGE_TOKENS[token]
-
-
-def cache_pixiv_item(
-    item: dict, *, download_urls: tuple[dict[str, str], ...] = (),
-    authorization_epoch: int | None = None, browsing_generation: int = 0,
-    publication: tuple[_DetailPublication, int] | None = None,
-) -> ArtworkDetail:
-    artwork_id = str(item.get("id") or "")
-    if not artwork_id.isdigit():
-        raise PixivPolicyError("无效作品 ID")
-    detail = ArtworkDetail(item, download_urls, authorization_epoch, browsing_generation,
-                           time.monotonic() + 3600, publication)
-    with PIXIV_STATE_LOCK:
-        if publication is not None:
-            owner, revision = publication
-            if revision < owner.published:
-                return detail
-            owner.published = revision
-            owner.audience = (item["restriction"], bool(item.get("loginOnly")))
-        PIXIV_CACHE.pop(artwork_id, None)
-        PIXIV_CACHE[artwork_id] = detail
-        while len(PIXIV_CACHE) > MAX_PIXIV_CACHE_ITEMS:
-            PIXIV_CACHE.popitem(last=False)
-    return detail
-
-
-def get_cached_pixiv_detail(artwork_id: str, *, authorization_epoch: int | None = None) -> ArtworkDetail | None:
-    with PIXIV_STATE_LOCK:
-        detail = PIXIV_CACHE.get(artwork_id)
-        if detail is not None:
-            if detail.authorization_epoch is not None and detail.authorization_epoch != authorization_epoch:
-                return None
-            PIXIV_CACHE.move_to_end(artwork_id)
-        return detail
-
-
-def _item_image_tokens_current(
-    item: dict,
-    *,
-    require_thumb: bool = True,
-) -> bool:
-    artwork_id = str(item.get("id") or "")
-    pages = item.get("pageImages")
-    thumb = str(item.get("thumb") or "")
-    if not artwork_id.isdigit() or not isinstance(pages, list) or not pages:
-        return False
-    if require_thumb and not thumb:
-        return False
-    proxy_urls = [thumb] if require_thumb else []
-    for page in pages:
-        if not isinstance(page, dict):
-            return False
-        # Ugoira pages carry no original still image; empty slots hold no token.
-        proxy_urls.extend(
-            url for url in (
-                str(page.get(quality) or "")
-                for quality in ("regular", "original")
-            ) if url
-        )
-    current = time.monotonic()
-    with PIXIV_STATE_LOCK:
-        for proxy_url in proxy_urls:
-            token = urllib.parse.parse_qs(
-                urllib.parse.urlsplit(proxy_url).query
-            ).get("token", [""])[0]
-            approved = IMAGE_TOKENS.get(token)
-            if not approved or approved[0] < current or str(approved[1]) != artwork_id:
-                return False
-    return True
+ARTWORKS = ArtworkResources(SEARCH_SESSION_LOCKS_GUARD, assert_authorization_generation)
 
 
 def read_pixiv_display_detail(
@@ -641,9 +522,9 @@ def read_pixiv_display_detail(
     refresh: bool = False,
 ) -> ArtworkDetail:
     raise_if_search_cancelled(cancel_event)
-    detail = None if refresh else get_cached_pixiv_detail(artwork_id, authorization_epoch=authorization_epoch)
+    detail = None if refresh else ARTWORKS.cached(artwork_id, authorization_epoch=authorization_epoch)
     cached = detail.item if detail is not None else None
-    if cached is not None and _item_image_tokens_current(
+    if cached is not None and ARTWORKS.current(
         cached, require_thumb=require_thumb,
     ):
         if cached.get("restriction") in RESTRICTED_CONTENT and not allow_r18:
@@ -661,7 +542,7 @@ def read_pixiv_download_detail(
     cancel_event: threading.Event | None, network_timeout: float = 90,
 ) -> ArtworkDetail:
     raise_if_search_cancelled(cancel_event)
-    detail = get_cached_pixiv_detail(artwork_id, authorization_epoch=authorization_epoch)
+    detail = ARTWORKS.cached(artwork_id, authorization_epoch=authorization_epoch)
     if detail is None or not detail.download_urls or detail.expires_at < time.monotonic():
         detail = _read_pixiv_detail(
             artwork_id, allow_r18, authorization_epoch=authorization_epoch,
@@ -670,18 +551,10 @@ def read_pixiv_download_detail(
     if detail.item["restriction"] in RESTRICTED_CONTENT and not allow_r18:
         raise PixivPolicyError("restricted artwork")
     if detail.authorization_epoch is not None and detail.authorization_epoch != authorization_epoch:
-        raise AuthorizationRevokedError("Pixiv 账户状态已变更，请重新准备下载")
+        raise AuthorizationRevokedError("Pixiv 账号状态已更改，请重新准备下载")
     raise_if_search_cancelled(cancel_event)
     detail.check_download()
     return detail
-
-
-def search_session_scope(session_key: tuple) -> str:
-    if session_key and session_key[0] == "tags" and len(session_key) >= 3:
-        return str(session_key[2])
-    if session_key and session_key[0] == "user" and len(session_key) >= 5:
-        return str(session_key[4])
-    return str(session_key[1]) if len(session_key) >= 2 else ""
 
 
 def clear_authorized_state(*, force: bool = True) -> bool:
@@ -697,17 +570,8 @@ def clear_authorized_state(*, force: bool = True) -> bool:
         APP_GALLERY.clear()
         POPULARITY.invalidate()
         ACCOUNTS.invalidate()
-        restricted_sessions = list(SEARCH_SESSIONS)
-        with PIXIV_STATE_LOCK:
-            PIXIV_CACHE.clear()
-            _DETAIL_WITHDRAWALS.clear()
-            _DETAIL_PUBLICATIONS.clear()
-            for token, row in list(IMAGE_TOKENS.items()):
-                if len(row) >= 4 and row[3] in RESTRICTED_CONTENT | {"account"}: IMAGE_TOKENS.pop(token, None)
-            for key in list(HISTORY_CACHE):
-                if len(key) >= 2 and key[1] == "r18": HISTORY_CACHE.pop(key, None)
-        for session_key in restricted_sessions:
-            _drop_search_session(session_key)
+        ARTWORKS.clear(account_only=True)
+        SEARCH.revoke()
     return True
 
 
@@ -750,7 +614,7 @@ def disconnect_authorized_session(expected_generation: int) -> None:
     global LOCAL_LOGOUT_REVISION, LOCAL_APP_SESSION_REVISION
     with credential_publication():
         if expected_generation != AUTHORIZATION_GENERATION:
-            raise AuthorizationRevokedError("账号状态已变更，请核对当前会话")
+            raise AuthorizationRevokedError("登录状态已更改，请确认当前账号。")
         try:
             _clear_shared_web_session()
             LOCAL_APP_SESSION_REVISION = SHARED_APP_SESSION.advance(prefix="empty:")
@@ -767,6 +631,19 @@ def disconnect_authorized_session(expected_generation: int) -> None:
             clear_authorized_state(force=True)
 
 
+def verify_web_identity(clean_value, cancel_event):
+    ensure_network_opener_current()
+    raw, _ = pixiv_request("https://www.pixiv.net/", session_value=clean_value,
+                           max_bytes=8 * 1024 * 1024, timeout=10, attempts=1, cancel_event=cancel_event)
+    parser = HomepageIdentity()
+    parser.feed(raw.decode("utf-8"))
+    owner = parser.user_id()
+    cookie_owner = re.match(r"(\d+)_", clean_value)
+    if cookie_owner and cookie_owner[1] != owner:
+        raise AccountError("identity_mismatch", "网页登录的账号与登录信息不符，请重新登录。")
+    return owner
+
+
 def connect_authorized_session(value: str, *, remember: bool, expected_generation: int | None = None,
                                cancel_event: threading.Event | None = None) -> int:
     # Verify the candidate without replacing the current account or holding the
@@ -776,16 +653,8 @@ def connect_authorized_session(value: str, *, remember: bool, expected_generatio
     with SEARCH_SESSION_LOCKS_GUARD:
         if generation != AUTHORIZATION_GENERATION or AUTH_METHOD.get() != "web":
             raise AccountError("revoked", "账户状态已变化，请重新打开登录窗口")
-    ensure_network_opener_current()
     with authentication_recovery(REQUEST_COORDINATOR):
-        raw, _ = pixiv_request("https://www.pixiv.net/", session_value=clean_value,
-                               max_bytes=8 * 1024 * 1024, timeout=10, attempts=1, cancel_event=cancel_event)
-    parser = HomepageIdentity()
-    parser.feed(raw.decode("utf-8"))
-    owner = parser.user_id()
-    cookie_owner = re.match(r"(\d+)_", clean_value)
-    if cookie_owner and cookie_owner[1] != owner:
-        raise AccountError("identity_mismatch", "官网账号与登录会话不一致，请重新登录")
+        owner = verify_web_identity(clean_value, cancel_event)
     global LOCAL_WEB_SESSION_REVISION
     with credential_publication(), search_request_publication():
         raise_if_search_cancelled(cancel_event)
@@ -864,6 +733,32 @@ READ_SCOPES = ReadScopes(
 )
 
 
+def web_search_scope(uid):
+    # A replacement Web login, even for the same UID, needs its own opt-in.
+    return account_scope(f"{uid}:{LOCAL_WEB_SESSION_REVISION}")
+
+
+def web_search_enabled():
+    if not AUTH_METHOD.web_search_scope or AUTH_METHOD.get() != "app":
+        return False
+    return AUTH_METHOD.web_search_scope == web_search_scope(ACCOUNTS.account().snapshot()["uid"]) and bool(read_session())
+
+
+def verified_search_session(generation, cancel_event=None, *, refresh=False):
+    with SEARCH_SESSION_LOCKS_GUARD:
+        assert_authorization_generation(generation)
+        if AUTH_METHOD.get() != "app":
+            raise AccountError("method", "网页登录已直接使用网页检索")
+        uid = ACCOUNTS.account().snapshot()["uid"]
+        value = read_session()
+    if not value:
+        raise AccountError("reauth", "请先在「我的账号」中用同一账号登录网页版，再切回「App 授权」。")
+    owner = ACCOUNTS.search_web_owner(generation, lambda: verify_web_identity(value, cancel_event), refresh=refresh)
+    if not uid or owner != uid:
+        raise AccountError("identity_mismatch", "网页版和 App 登录的账号不同。请在「我的账号」中用同一账号重新登录网页版。")
+    return uid, value
+
+
 def auth_status_snapshot() -> dict:
     global AUTHORIZATION_ACTIVE
     with SEARCH_SESSION_LOCKS_GUARD:
@@ -887,6 +782,8 @@ def auth_status_snapshot() -> dict:
             "authState": ("authorized" if identity_confirmed else "unconfirmed") if session_present else "unauthenticated",
             "authorizationGeneration": AUTHORIZATION_GENERATION,
             "authMethod": method,
+            "webSearchEnabled": session_present and web_search_enabled(),
+            "webSearchRevision": AUTH_METHOD.web_search_revision,
             "authMethodNeedsRepair": AUTH_METHOD.needs_repair,
             "workspaceScope": scope,
             "workspacePriorScope": prior_scope,
@@ -895,23 +792,9 @@ def auth_status_snapshot() -> dict:
         }
 
 
-def history_lock_for(*parts) -> threading.Lock:
-    key = tuple(str(part) if not isinstance(part, tuple) else part for part in parts)
-    with _HISTORY_LOCKS_GUARD:
-        lock = _HISTORY_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _HISTORY_LOCKS[key] = lock
-        return lock
-
-
-def validated_session(force: bool = False) -> bool:
-    return validated_authorization(force=force)[0]
-
-
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise PixivPolicyError("Pixiv 响应包含重定向，已按安全策略拒绝")
+        reject_pixiv_redirect(req.full_url, req.get_header("Cookie", ""), headers)
 
 
 PIXIV_OPENER = PooledOpener(StrictLoopbackProxyHandler({}), NoRedirectHandler(),
@@ -921,131 +804,6 @@ PIXIV_NETWORK_FINGERPRINT: tuple[str] | None = None
 PIXIV_NETWORK_CHECKED_AT = 0.0
 PIXIV_NETWORK_LOCK = threading.Lock()
 NETWORK_RECHECK_SECONDS = 1.0
-
-
-def _prune_image_tokens_locked(current: float, reusable: dict | None = None) -> None:
-    for token, row in list(IMAGE_TOKENS.items()):
-        if not row or row[0] < current:
-            IMAGE_TOKENS.pop(token, None)
-        elif reusable is not None and len(row) >= 6 and row[1:] in reusable:
-            reusable[row[1:]] = token
-    _cap_image_tokens_locked()
-
-
-def _cap_image_tokens_locked() -> None:
-    overflow = len(IMAGE_TOKENS) - MAX_IMAGE_TOKENS
-    if overflow > 0:
-        for token in tuple(islice(IMAGE_TOKENS, overflow)):
-            del IMAGE_TOKENS[token]
-
-
-def prune_image_tokens(now: float | None = None) -> None:
-    current = time.monotonic() if now is None else float(now)
-    with PIXIV_STATE_LOCK:
-        _prune_image_tokens_locked(current)
-
-
-def prune_search_image_tokens(session_key: tuple) -> None:
-    with PIXIV_STATE_LOCK:
-        for token, row in list(IMAGE_TOKENS.items()):
-            if len(row) >= 6 and row[4] == session_key:
-                IMAGE_TOKENS.pop(token, None)
-
-
-def image_token_cache_control(row: tuple) -> str:
-    if len(row) >= 4 and row[3] in RESTRICTED_CONTENT | {"account"}:
-        return "no-store"
-    return "no-store" if len(row) >= 6 else "private,max-age=3600"
-
-
-def assert_image_token_authorization(row: tuple) -> None:
-    if len(row) < 4 or row[3] not in RESTRICTED_CONTENT | {"account"}:
-        return
-    epoch = row[6] if len(row) >= 7 else (row[4] if len(row) == 5 else None)
-    if not isinstance(epoch, int) or isinstance(epoch, bool):
-        raise AuthorizationRevokedError("限制级图片授权已失效")
-    assert_authorization_generation(epoch)
-
-
-def authorize_image_proxy(
-    proxy_url: str, artwork_id: str, restriction: str = "safe", *,
-    search_session: tuple | None = None, search_page: int | None = None,
-    authorization_epoch: int | None = None,
-) -> str:
-    return _authorize_image_proxy_batch([(
-        proxy_url,
-        artwork_id,
-        restriction,
-        search_session,
-        search_page,
-        authorization_epoch,
-    )])[0]
-
-
-def _authorize_image_proxy_batch(entries: list[tuple]) -> list[str]:
-    if not entries:
-        return []
-    if len(entries) > MAX_IMAGE_TOKENS:
-        raise PixivPolicyError("图片授权数量超出上限")
-    prepared = []
-    epochs = set()
-    for (
-        proxy_url,
-        artwork_id,
-        restriction,
-        search_session,
-        search_page,
-        authorization_epoch,
-    ) in entries:
-        remote_url = urllib.parse.parse_qs(
-            urllib.parse.urlsplit(str(proxy_url)).query
-        ).get("url", [""])[0]
-        if not is_allowed_pixiv_url(remote_url, image_only=True):
-            raise PixivPolicyError("invalid approved image")
-        if restriction not in RESTRICTED_CONTENT | {"safe", "account"}:
-            raise PixivPolicyError("invalid image restriction")
-        grant = (artwork_id, remote_url, restriction)
-        if search_session is not None and search_page is not None:
-            grant += (search_session, max(1, int(search_page)))
-        scope = None
-        if restriction in RESTRICTED_CONTENT | {"account"}:
-            if type(authorization_epoch) is not int:
-                raise AuthorizationRevokedError("限制级图片授权已失效")
-            scope = authorization_epoch
-            epochs.add(scope)
-            grant += (scope,)
-        # Keep the CDN URL private. Renewing a capability for the same source
-        # and authorization scope produces the same cache identity.
-        identity = json.dumps((artwork_id, remote_url, restriction, scope)).encode("utf-8")
-        version = hmac.digest(_IMAGE_SOURCE_KEY, identity, "sha256").hex()
-        prepared.append((grant, version))
-    capabilities = []
-    # Only list thumbnails reuse tokens. A cancelled detail owns its own grants.
-    reusable = {grant: None for grant, _ in prepared if len(grant) >= 5}
-    with SEARCH_SESSION_LOCKS_GUARD:
-        for epoch in epochs:
-            assert_authorization_generation(epoch)
-        with PIXIV_STATE_LOCK:
-            now = time.monotonic()
-            _prune_image_tokens_locked(now, reusable)
-            for grant, version in prepared:
-                token = reusable.get(grant)
-                if token is None:
-                    token = secrets.token_urlsafe(24)
-                    IMAGE_TOKENS[token] = (now + 3600, *grant)
-                    if grant in reusable:
-                        reusable[grant] = token
-                else:
-                    IMAGE_TOKENS[token] = IMAGE_TOKENS.pop(token)
-                capabilities.append("/api/pixiv/image?" + urllib.parse.urlencode({"token": token, "source": version}))
-            _cap_image_tokens_locked()
-    return capabilities
-
-
-def _assign_image_tokens(fields: list[tuple[dict, str, tuple]]) -> None:
-    urls = _authorize_image_proxy_batch([entry for _, _, entry in fields])
-    for (target, key, _), url in zip(fields, urls, strict=True):
-        target[key] = url
 
 
 def _view_date_proof(generation, author, stamp):
@@ -1061,72 +819,6 @@ def _author_page_for_display(result, generation):
             item = {**item, "viewProof": _view_date_proof(generation, item["userId"], stamp)}
         items.append(item)
     return {**result, "items": items}
-
-
-def _authorize_artwork_images(
-    items: list[dict], *, search_session: tuple | None = None, search_page: int | None = None,
-    authorization_epoch: int | None = None, account_bound: bool = False, verified_detail: bool = False,
-) -> None:
-    fields = []
-    with SEARCH_SESSION_LOCKS_GUARD:
-        for item in items:
-            artwork_id = str(item["id"])
-            rating, login_only = item.get("restriction") or "safe", bool(item.get("loginOnly"))
-            owner = _DETAIL_PUBLICATIONS.get(artwork_id)
-            if not verified_detail and owner is not None and owner.last_denial and owner.audience != (rating, login_only):
-                if authorization_epoch is not None and owner.audience == (rating, True):
-                    item["loginOnly"] = login_only = True
-                else:
-                    item["thumb"] = ""
-                    item.pop("pageImages", None)
-                    continue
-            restriction = "account" if account_bound or login_only else rating
-            if item.get("thumb"):
-                fields.append((item, "thumb", (
-                    item["thumb"], artwork_id, restriction, search_session, search_page, authorization_epoch,
-                )))
-            for page in item.get("pageImages") or []:
-                for key in ("regular", "original"):
-                    if page.get(key):
-                        fields.append((page, key, (page[key], artwork_id, restriction, None, None, authorization_epoch)))
-        _assign_image_tokens(fields)
-
-
-def authorize_item_images(
-    item: dict, *, search_session: tuple | None = None, search_page: int | None = None,
-    authorization_epoch: int | None = None, account_bound: bool = False, verified_detail: bool = False,
-) -> dict:
-    _authorize_artwork_images([item], search_session=search_session, search_page=search_page,
-                              authorization_epoch=authorization_epoch, account_bound=account_bound,
-                              verified_detail=verified_detail)
-    return item
-
-
-def _authorize_profile_images(profiles, keys, *, id_key, id_prefix, restriction="safe", authorization_epoch=None):
-    fields = []
-    for profile in profiles:
-        for key in keys:
-            if url := profile.get(key):
-                proxy = "/api/pixiv/image?" + urllib.parse.urlencode({"url": url})
-                fields.append((profile, key, (proxy, id_prefix + profile[id_key], restriction, None, None, authorization_epoch)))
-    _assign_image_tokens(fields)
-
-
-def revoke_item_image_tokens(item: dict) -> None:
-    tokens: set[str] = set()
-    candidates = [item.get("thumb")]
-    for page in item.get("pageImages") or []:
-        if isinstance(page, dict):
-            candidates.extend((page.get("regular"), page.get("original")))
-    for proxy_url in candidates:
-        token = urllib.parse.parse_qs(
-            urllib.parse.urlsplit(str(proxy_url or "")).query
-        ).get("token", [""])[0]
-        if token:
-            tokens.add(token)
-    with PIXIV_STATE_LOCK:
-        for token in tokens:
-            IMAGE_TOKENS.pop(token, None)
 
 
 def configured_loopback_proxy() -> str:
@@ -1155,7 +847,7 @@ def _update_network_opener(*, max_age: float) -> str:
         # A failed replacement may not mark the old route as freshly checked.
         PIXIV_NETWORK_CHECKED_AT = float("-inf")
         configuration = (PIXIV_OPENER.configuration if isinstance(PIXIV_OPENER, BrowserTransport)
-                         else load_browser_profile(history_path().with_name("browser-profile.json")))
+                         else load_browser_profile(LIBRARY / "browser-profile.json"))
         configuration = replace(configuration, language=LOGIN_CONTEXT.accept_language)
         opener = BrowserTransport(proxy, profile=configuration)
         HTTP_LOG.info("Pixiv browser transport profile=%s revision=%s", opener.profile, configuration.revision)
@@ -1274,7 +966,7 @@ def pixiv_request(
         check_context()
         raise_if_search_cancelled(cancel_event)
         if "Cookie" in request_headers and authorization_generation() != epoch:
-            raise AuthorizationRevokedError("Pixiv 账户状态已变更，请重新发起请求")
+            raise AuthorizationRevokedError("Pixiv 账号状态已更改，请重新发起请求")
 
     def check_queue():
         check_request()
@@ -1289,7 +981,9 @@ def pixiv_request(
     def block_response(kind):
         with SEARCH_SESSION_LOCKS_GUARD:
             check_request()
-            if kind == "authentication_required" and "Cookie" in request_headers and not session_value:
+            if kind == "authentication_required" and "Cookie" in request_headers:
+                if session_value:
+                    return AccountError("reauth", "网页登录已失效，请在「我的账号」中重新登录。")
                 invalidate_web_session(epoch)
             return REQUEST_COORDINATOR.block(kind)
 
@@ -1407,8 +1101,6 @@ def pixiv_request(
                 if exc.code == 401:
                     if image_only:
                         raise RequestBlockedError("access_denied") from exc
-                    if session_value:
-                        raise AccountError("reauth", "网页登录尚未完成，请在登录窗口继续登录") from exc
                     raise block_response("authentication_required") from exc
                 if exc.code == 403:
                     raise RequestBlockedError("access_denied") from exc
@@ -1458,7 +1150,7 @@ def detect_pixiv_verification_response(raw: bytes, output: BinaryIO | None) -> N
 
 def pixiv_json(
     url: str, *, timeout: float = 25, attempts: int = 2,
-    cancel_event: threading.Event | None = None,
+    cancel_event: threading.Event | None = None, session_value: str = "",
 ) -> dict:
     request_options = {
         "max_bytes": 8 * 1024 * 1024,
@@ -1467,6 +1159,8 @@ def pixiv_json(
     }
     if cancel_event is not None:
         request_options["cancel_event"] = cancel_event
+    if session_value:
+        request_options["session_value"] = session_value
     raw, content_type = pixiv_request(url, **request_options)
     if content_type != "application/json":
         raise PixivPolicyError("Pixiv 返回了非 JSON 数据")
@@ -1485,7 +1179,7 @@ def pixiv_json(
     return data
 
 
-def search_pixiv_json(url: str, cancel_event: threading.Event | None) -> dict:
+def search_pixiv_json(url: str, cancel_event: threading.Event | None, *, session_value: str = "") -> dict:
     raise_if_search_cancelled(cancel_event)
     while not SEARCH_NETWORK_SLOTS.acquire(timeout=SEARCH_NETWORK_POLL_SECONDS):
         raise_if_search_cancelled(cancel_event)
@@ -1496,6 +1190,8 @@ def search_pixiv_json(url: str, cancel_event: threading.Event | None) -> dict:
             "attempts": 2,
             "cancel_event": cancel_event,
         }
+    if session_value:
+        options["session_value"] = session_value
     try:
         raise_if_search_cancelled(cancel_event)
         future = SEARCH_NETWORK_POOL.submit(copy_context().run, pixiv_json, url, **options)
@@ -1545,10 +1241,6 @@ def windows_proxy_state() -> dict:
     env_proxy = os.getenv("HTTPS_PROXY") or os.getenv("https_proxy") or ""
     mode = "manual-env" if env_proxy else ("system-proxy" if enabled else "direct-or-tun")
     return {"mode": mode, "proxyEnabled": enabled, "proxyServer": server if enabled else "", "proxyStored": stored_server, "pac": pac if enabled else "", "environmentProxy": bool(env_proxy)}
-
-
-def network_error_kind(exc: Exception) -> str:
-    return classify_network_error(exc).kind
 
 
 NETWORK_DIAGNOSTIC_TARGETS = (
@@ -1621,7 +1313,7 @@ def human_network_summary(state: dict, selected_proxy: str, checks: list[dict]) 
         guidance = "请在 Pixiv 官方页面完成登录或验证，再点击继续请求后检测。"
     elif "waiting" in failures:
         seconds = max(row.get("retryAfterSeconds", 0) for row in checks)
-        headline = "请求冷却中，网络检测暂缓" if any(row.get("errorCode") == "upstream_rate_limit" for row in checks) else "请求正在排队，网络检测暂缓"
+        headline = "请求过于频繁，请稍后再检测网络。" if any(row.get("errorCode") == "upstream_rate_limit" for row in checks) else "请求正在排队，网络检测暂缓"
         guidance = f"请在 {seconds} 秒后重新检测。"
     elif pixiv_ok and cdn_ok:
         headline = "当前网络可以使用 Pixiv"
@@ -1650,163 +1342,15 @@ def human_network_summary(state: dict, selected_proxy: str, checks: list[dict]) 
     return {"routeLabel": route, "headline": headline, "guidance": guidance}
 
 
-def history_cache_key(tag: str, mode: str, namespace: tuple | None = None) -> tuple:
-    return (tag, mode) if namespace is None else ("search", namespace, tag, mode)
-
-
-def _history_state(tag: str, mode: str, namespace: tuple | None = None, date_range: SearchDateRange | None = None) -> dict:
-    key = history_cache_key(tag, mode, namespace)
-    with SEARCH_SESSION_LOCKS_GUARD:
-        state = HISTORY_CACHE.get(key)
-        session = SEARCH_SESSIONS.get(namespace) if namespace is not None else None
-        if state is None and session is not None:
-            state = session.get("sourceCheckpoints", {}).pop((tag, mode), None)
-        if state is None:
-            state = {
-                "items": [], "ids": set(), "queue": [],
-                "nextEnd": date_range.end if date_range else datetime.now(timezone(timedelta(hours=9))).date(),
-                "minDate": max(date(2007, 9, 10), date_range.start) if date_range else date(2007, 9, 10),
-                "baseOffset": 0, "exhausted": False, "budgetExhausted": False,
-                "truncatedDates": [], "touched": time.monotonic(),
-            }
-        HISTORY_CACHE[key] = state
-        state["touched"] = time.monotonic()
-        if len(HISTORY_CACHE) > MAX_HISTORY_SOURCES:
-            with _HISTORY_LOCKS_GUARD:
-                active_keys = set(_HISTORY_LOCKS)
-            candidates = sorted(
-                (
-                    (row.get("touched", 0.0), cache_key)
-                    for cache_key, row in HISTORY_CACHE.items()
-                    if cache_key != key and cache_key not in active_keys
-                    and (len(cache_key) != 4 or cache_key[1] not in SEARCH_SESSION_LOCKS)
-                ),
-                key=lambda candidate: (candidate[0], repr(candidate[1])),
-            )
-            for _touched, stale_key in candidates[: len(HISTORY_CACHE) - MAX_HISTORY_SOURCES]:
-                stale = HISTORY_CACHE.pop(stale_key)
-                if len(stale_key) == 4:
-                    _, owner_key, source_tag, source_mode = stale_key
-                    owner = SEARCH_SESSIONS.get(owner_key)
-                    if owner is not None:
-                        offset = SEARCH_SOURCE_OFFSETS.get((owner_key, source_tag, source_mode), 0)
-                        _trim_history_rows(stale, offset)
-                        owner.setdefault("sourceCheckpoints", {})[source_tag, source_mode] = stale
-        return state
-
-
-def _queue_older_window(state: dict) -> None:
-    if state["exhausted"]: return
-    epoch = state.get("minDate", date(2007, 9, 10)); end = state["nextEnd"]
-    if end < epoch:
-        state["exhausted"] = True; return
-    start = max(epoch, end - timedelta(days=29))
-    state["queue"].append({"start": start, "end": end, "initialized": False})
-    state["nextEnd"] = start - timedelta(days=1)
-
-
-def extend_history(
-    tag: str,
-    mode: str,
-    need_count: int,
-    allow_r18: bool = False,
-    *,
-    logged_in: bool = False,
-    work_type: str = "all",
-    max_requests: int = MAX_HISTORY_REQUESTS,
-    max_seconds: float = MAX_HISTORY_SECONDS,
-    budget: dict | None = None,
-    namespace: tuple | None = None,
-    date_range: SearchDateRange | None = None,
-    cancel_event: threading.Event | None = None,
-) -> dict:
-    if date_range is not None and namespace is None:
-        namespace = ("dates", date_range)
-    cache_key = history_cache_key(tag, mode, namespace)
-    with history_lock_for(*cache_key):
-        state = _history_state(tag, mode, namespace, date_range)
-        state["budgetExhausted"] = False
-        if budget is None:
-            budget = {"started": time.monotonic(), "requests": 0}
-
-        def budget_available() -> bool:
-            raise_if_search_cancelled(cancel_event)
-            request_limit = min(max_requests, budget.get("requestLimit", max_requests))
-            deadline = min(budget["started"] + max_seconds, budget.get("deadline", float("inf")))
-            return budget["requests"] < request_limit and time.monotonic() < deadline
-
-        def consume_request() -> None:
-            budget["requests"] += 1
-
-        while state.get("baseOffset", 0) + len(state["items"]) < need_count and not state["exhausted"]:
-            raise_if_search_cancelled(cancel_event)
-            if not budget_available():
-                state["budgetExhausted"] = True
-                break
-            if not state["queue"]: _queue_older_window(state)
-            if not state["queue"]: break
-            window = state["queue"][0]
-            page = window.get("page", 1)
-            consume_request()
-            block = search_response_block(search_pixiv_json(
-                build_search_url(tag, page, mode=mode, start_date=window["start"], end_date=window["end"], work_type=work_type),
-                cancel_event,
-            ), work_type)
-            rows = block.get("data") or []
-            total = int(block.get("total") or 0) if not window["initialized"] else 0
-            split = total > 600 and window["start"] < window["end"]
-            candidates = []
-            if not split or mode == "r18":
-                for raw in rows:
-                    try:
-                        candidate = normalize_search_item(raw, allow_r18=allow_r18, logged_in=logged_in)
-                    except PixivPolicyError:
-                        continue
-                    candidates.append(candidate)
-                    if split and candidate["restriction"] in RESTRICTED_CONTENT:
-                        break
-            if not window["initialized"]:
-                if mode == "r18" and total > 0 and not any(
-                    item["restriction"] in RESTRICTED_CONTENT for item in candidates
-                ):
-                    raise PixivPolicyError("账号设置不允许限制级搜索，或 Pixiv 未返回可用内容")
-                if split:
-                    span = (window["end"] - window["start"]).days
-                    mid = window["start"] + timedelta(days=span // 2)
-                    newer = {"start": mid + timedelta(days=1), "end": window["end"], "initialized": False}
-                    older = {"start": window["start"], "end": mid, "initialized": False}
-                    state["queue"][0:1] = [newer, older]; continue
-                pages = min(10, max(0, int(block.get("lastPage") or 0)))
-                window.update({"initialized": True, "page": page, "pages": pages})
-                if total > 600:
-                    state["truncatedDates"].append(window["start"].isoformat())
-                if not pages:
-                    state["queue"].pop(0); continue
-            for candidate in candidates:
-                artwork_id = candidate["id"]
-                if artwork_id in state["ids"]: continue
-                if date_range and not date_range.contains(candidate["date"]): continue
-                if mode == "r18" and candidate["restriction"] not in RESTRICTED_CONTENT: continue
-                state["ids"].add(artwork_id); state["items"].append(candidate)
-            # date_d bounds publication time, not ID order within one timestamp.
-            # Real timestamps let the first batch confirm a useful prefix;
-            # day-only values conservatively keep that day's tie pending.
-            if rows and isinstance(rows[-1], dict):
-                last = rows[-1]
-                last_day = publication_date(last.get("createDate"))
-                last_id = str(last.get("id") or "")
-                if last_day and last_id.isascii() and last_id.isdigit():
-                    window["unreadBound"] = (publication_timestamp(last.get("createDate")) or publication_day_upper_bound(last_day), None)
-            window["page"] += 1
-            if window["page"] > window["pages"]:
-                state["queue"].pop(0)
-                if not state["queue"] and state["nextEnd"] < state["minDate"]:
-                    state["exhausted"] = True
-        return state
+SEARCH = SearchSessions(
+    SEARCH_SESSION_LOCKS_GUARD, check_authorization=assert_authorization_generation,
+    check_cancelled=raise_if_search_cancelled, authorize_images=ARTWORKS.authorize_works,
+    prune_images=ARTWORKS.prune_search,
+)
 
 
 ARTISTS = ArtistService(search_pixiv_json)
-ACCOUNTS = AccountPages(directory=history_path().parent,
+ACCOUNTS = AccountPages(directory=LIBRARY,
     cache_path=session_revision_path().with_name("account-cache.sqlite3"), request_json=pixiv_json,
     request_homepage=lambda: pixiv_request("https://www.pixiv.net/", max_bytes=8*1024*1024)[0].decode("utf-8"),
     generation=authorization_generation, coordinator=REQUEST_COORDINATOR, proxy=ensure_network_opener_current,method=AUTH_METHOD.get,
@@ -1814,7 +1358,7 @@ ACCOUNTS = AccountPages(directory=history_path().parent,
     credential_publication=credential_publication, login_publication=app_login_publication,
     confirm_web_owner=confirm_web_workspace, invalidate_web_session=invalidate_web_session)
 ACCOUNT_AUTH = AccountAuthorization(ACCOUNTS)
-CLOUD_STATE = CloudState(history_path().with_name("cloud-state.sqlite3"))
+CLOUD_STATE = CloudState(LIBRARY / "cloud-state.sqlite3")
 
 
 def cloud_web_context(generation):
@@ -1868,10 +1412,13 @@ def popularity_bookmark_metadata(identifier, mode, generation):
 
 def popularity_search_metadata(job, generation, cancel_event):
     ACCOUNTS.check(generation)
-    result=search_pixiv_results(job["query"],job["mode"],job["sourcePage"],job["workType"],job["includeAi"],
-        authorized=True,authorization_epoch=generation,cancel_event=cancel_event,fuzzy=job["fuzzy"],
-        start_date=job["startDate"],end_date=job["endDate"],snapshot_id=job["index"],authorize_images=False,
-        sort_source_generation=job.get("sourceGeneration", "legacy" if job["items"] or job["sourcePage"] > 1 else ""))
+    source = job.get("sourceGeneration", "legacy" if job["items"] or job["sourcePage"] > 1 else "")
+    result = search_pixiv_results(
+        job["query"], job["mode"], job["sourcePage"], job["workType"], job["includeAi"],
+        authorized=True, authorization_epoch=generation, cancel_event=cancel_event,
+        fuzzy=job["fuzzy"], start_date=job["startDate"], end_date=job["endDate"],
+        snapshot_id=job["index"], authorize_images=False, sort_source_generation=source,
+    )
     ACCOUNTS.check(generation)
     return result
 
@@ -1892,17 +1439,13 @@ def _invalidate_browsing_state():
     POPULARITY.invalidate()
     DISCOVERY.invalidate()
     reset_search_caches()
-    with PIXIV_STATE_LOCK:
-        PIXIV_CACHE.clear()
-        _DETAIL_WITHDRAWALS.clear()
-        _DETAIL_PUBLICATIONS.clear()
-        IMAGE_TOKENS.clear()
+    ARTWORKS.clear()
 
 
 def _observe_web_policy(owner=None):
     """Adopt committed policy for the active Web session without a network read."""
     global OBSERVED_WEB_POLICY
-    if BACKEND_STOP.is_set() or AUTH_METHOD.get() != "web":
+    if BACKEND_STOP.is_set() or (owner is None and AUTH_METHOD.get() != "web"):
         return False
     if owner is None:
         cookie = web_session_cookie_header().get("Cookie", "")
@@ -1979,314 +1522,10 @@ WEB_DISPLAY_SETTINGS = WebDisplaySettings(ACCOUNTS, CLOUD.context, CLOUD_WEB.pos
 def reset_search_caches() -> None:
     cancel_all_search_requests()
     ARTISTS.clear()
-    with SEARCH_SESSION_LOCKS_GUARD, PIXIV_STATE_LOCK:
-        for token, row in list(IMAGE_TOKENS.items()):
-            if len(row) >= 6:
-                IMAGE_TOKENS.pop(token, None)
-        HISTORY_CACHE.clear()
-        SEARCH_PAGE_CACHE.clear()
-        for session in SEARCH_SESSIONS.values():
-            if session.get("identityIndex") is not None:
-                session["identityIndex"].close()
-        SEARCH_SESSIONS.clear()
-        SEARCH_SOURCE_OFFSETS.clear()
-    with AUTHOR_RESOLUTION_CACHE_LOCK:
-        AUTHOR_RESOLUTION_CACHE.clear()
-
-
-def _drop_search_session(session_key: tuple) -> None:
     with SEARCH_SESSION_LOCKS_GUARD:
-        prune_search_image_tokens(session_key)
-        session = SEARCH_SESSIONS.pop(session_key, None)
-        if session is not None and session.get("identityIndex") is not None:
-            session["identityIndex"].close()
-        SEARCH_PAGE_CACHE.drop(session_key)
-        for source_key in [key for key in SEARCH_SOURCE_OFFSETS if key[0] == session_key]:
-            SEARCH_SOURCE_OFFSETS.pop(source_key, None)
-        for history_key in [
-            key for key in HISTORY_CACHE
-            if isinstance(key, tuple) and len(key) == 4 and key[0] == "search" and key[1] == session_key
-        ]:
-            HISTORY_CACHE.pop(history_key, None)
-
-
-def search_session_lock(session_key: tuple) -> threading.Lock:
-    with SEARCH_SESSION_LOCKS_GUARD:
-        lock = SEARCH_SESSION_LOCKS.get(session_key)
-        if lock is None:
-            lock = threading.Lock()
-            SEARCH_SESSION_LOCKS[session_key] = lock
-        return lock
-
-
-@contextmanager
-def locked_search_session(
-    session_key: tuple,
-    cancel_event: threading.Event | None = None,
-):
-    lock = search_session_lock(session_key)
-    while not lock.acquire(timeout=0.1):
-        raise_if_search_cancelled(cancel_event)
-    try:
-        raise_if_search_cancelled(cancel_event)
-        yield
-    finally:
-        lock.release()
-
-
-def _touch_search_session(session_key: tuple) -> dict:
-    with SEARCH_SESSION_LOCKS_GUARD:
-        now = time.monotonic()
-        active_keys = set(SEARCH_SESSION_LOCKS)
-        for stale_key, old in list(SEARCH_SESSIONS.items()):
-            if stale_key != session_key and stale_key not in active_keys and now - old.get("touched", now) >= SEARCH_SESSION_IDLE_SECONDS:
-                _drop_search_session(stale_key)
-        session = SEARCH_SESSIONS.pop(session_key, None)
-        if session is None:
-            session = {
-                "items": [], "baseIndex": 0,
-                "sourceDone": {}, "budgetExhausted": False, "truncatedDates": set(),
-                "identity": secrets.token_hex(16),
-            }
-        session["touched"] = now
-        SEARCH_SESSIONS[session_key] = session
-        while len(SEARCH_SESSIONS) > MAX_SEARCH_SESSIONS:
-            active_keys = set(SEARCH_SESSION_LOCKS)
-            stale_key = next((
-                key for key in SEARCH_SESSIONS
-                if key != session_key and key not in active_keys
-            ), None)
-            if stale_key is None:
-                break
-            _drop_search_session(stale_key)
-        return session
-
-
-def assert_search_commit_allowed(
-    session_key: tuple,
-    session: dict,
-    authorization_epoch: int | None,
-    cancel_event: threading.Event | None,
-) -> None:
-    assert_authorization_generation(authorization_epoch)
-    raise_if_search_cancelled(cancel_event)
-    if SEARCH_SESSIONS.get(session_key) is not session:
-        raise SearchCancelledError("搜索缓存已重置")
-
-
-def _publish_search_pages(session_key, session, page, page_rows, authorization_epoch, *,
-                          prefetch, authorize_images=True):
-    """Publish the retained window while the caller holds the search commit guard."""
-    SEARCH_PAGE_CACHE.store_pages(session_key, page, page_rows)
-    selected = SEARCH_PAGE_CACHE.get_page(session_key, page) or []
-    available_pages = SEARCH_PAGE_CACHE.available_pages(session_key)
-    remove_count = result_window_trim_count(
-        len(session["items"]), base_index=session["baseIndex"], current_page=page,
-        per_page=SEARCH_PER_PAGE, keep_behind=SEARCH_KEEP_BEHIND,
-    )
-    if remove_count:
-        del session["items"][:remove_count]
-        session["baseIndex"] += remove_count
-    items = [] if prefetch else copy.deepcopy(selected)
-    if authorize_images and items:
-        _authorize_artwork_images(items, search_session=session_key, search_page=page,
-                                  authorization_epoch=authorization_epoch)
-    return items, available_pages, available_pages[-1] if available_pages else 0
-
-
-def _trim_history_source(session_key: tuple, tag: str, mode: str) -> None:
-    with SEARCH_SESSION_LOCKS_GUARD:
-        state = HISTORY_CACHE.get(history_cache_key(tag, mode, session_key))
-        offset = SEARCH_SOURCE_OFFSETS.get((session_key, tag, mode))
-        if state is not None and offset is not None:
-            _trim_history_rows(state, offset - SEARCH_KEEP_BEHIND * SEARCH_PER_PAGE)
-
-
-def _trim_history_rows(state: dict, keep_from: int) -> None:
-    base = int(state.get("baseOffset", 0))
-    remove_count = min(len(state["items"]), keep_from - base)
-    if remove_count <= 0:
-        return
-    removed = state["items"][:remove_count]
-    del state["items"][:remove_count]
-    state["baseOffset"] = base + remove_count
-    retained_ids = {str(row.get("id") or "") for row in state["items"]}
-    for row in removed:
-        artwork_id = str(row.get("id") or "")
-        if artwork_id and artwork_id not in retained_ids:
-            state["ids"].discard(artwork_id)
-
-
-def load_search_source(
-    session_key: tuple,
-    tag: str,
-    mode: str,
-    need_count: int,
-    allow_r18: bool,
-    budget: dict,
-    *,
-    logged_in: bool = False,
-    cancel_event: threading.Event | None = None,
-    date_range: SearchDateRange | None = None,
-) -> dict:
-    state = extend_history(
-        tag, mode, need_count, allow_r18=allow_r18, budget=budget,
-        namespace=session_key, cancel_event=cancel_event, work_type=session_key[3],
-        date_range=date_range, logged_in=logged_in,
-    )
-    source_key = (session_key, tag, mode)
-    base = int(state.get("baseOffset", 0))
-    with SEARCH_SESSION_LOCKS_GUARD:
-        offset = max(base, int(SEARCH_SOURCE_OFFSETS.get(source_key, base)))
-    start = min(len(state["items"]), max(0, offset - base))
-    rows = list(state["items"][start:])
-    has_more = not state["exhausted"] or bool(state["queue"])
-    result = {
-        "rows": rows,
-        "nextOffset": base + len(state["items"]),
-        "hasMore": has_more,
-        "budgetExhausted": bool(state.get("budgetExhausted")),
-        "truncatedDates": list(state.get("truncatedDates") or []),
-        "upperBound": _history_unread_bound(state),
-    }
-    return result
-
-
-def _history_unread_bound(state: dict) -> tuple[str, int | None] | None:
-    if state["exhausted"]:
-        return None
-    if state["queue"]:
-        window = state["queue"][0]
-        return window.get("unreadBound", (publication_day_upper_bound(window["end"]), None))
-    next_end = state["nextEnd"]
-    return (publication_day_upper_bound(next_end), None) if next_end >= state["minDate"] else None
-
-
-def _unread_bound_key(bound: tuple[str, int | None]) -> tuple[str, int | float]:
-    return bound[0], float("inf") if bound[1] is None else bound[1]
-
-
-def _newest_unread_bound(session: dict, sources: list, initial_day: str):
-    bounds = [
-        session.get("sourceBounds", {}).get(source, (publication_day_upper_bound(initial_day), None))
-        for source in sources if not session["sourceDone"].get(source)
-    ]
-    return max((bound for bound in bounds if bound is not None), key=_unread_bound_key, default=None)
-
-
-@contextmanager
-def _allocated_search_source_budget(budget: dict, remaining_sources: int):
-    """Reserve a fair share while retaining the shared request/time totals."""
-    now = time.monotonic()
-    count = max(1, remaining_sources)
-    remaining_requests = max(0, MAX_HISTORY_REQUESTS - budget["requests"])
-    remaining_seconds = max(0.0, budget["started"] + MAX_HISTORY_SECONDS - now)
-    budget["requestLimit"] = min(
-        MAX_HISTORY_REQUESTS, budget["requests"] + max(1, remaining_requests // count),
-    )
-    budget["deadline"] = now + remaining_seconds / count
-    try:
-        yield
-    finally:
-        budget.pop("requestLimit", None)
-        budget.pop("deadline", None)
-
-
-def _search_sort_key(item: dict) -> tuple[str, int]:
-    try:
-        artwork_number = int(item.get("id") or 0)
-    except (TypeError, ValueError):
-        artwork_number = 0
-    return str(item.get("sortDate") or item.get("date") or ""), artwork_number
-
-
-def _user_rows(payload: object) -> list[dict]:
-    """Extract Pixiv user rows, including the real userPreviews[].user shape."""
-    if isinstance(payload, list):
-        result: list[dict] = []
-        for value in payload:
-            if not isinstance(value, dict):
-                continue
-            nested = value.get("user")
-            result.append(nested if isinstance(nested, dict) else value)
-        return result
-    if not isinstance(payload, dict):
-        return []
-    nested_user = payload.get("user")
-    if isinstance(nested_user, dict):
-        return [nested_user]
-    for key in ("data", "users", "userPreviews"):
-        rows = _user_rows(payload.get(key))
-        if rows:
-            return rows
-    return []
-
-
-def _author_rows_from_payload(payload: object) -> list[dict]:
-    if not isinstance(payload, dict):
-        raise PixivPolicyError("Pixiv 画师搜索结果格式异常")
-    page = payload.get("page")
-    users = payload.get("users")
-    if not isinstance(page, dict) or not isinstance(users, (list, dict)):
-        raise PixivPolicyError("Pixiv 画师搜索结果格式异常")
-    ordered_ids = page.get("userIds")
-    if not isinstance(ordered_ids, list) or len(ordered_ids) > 100:
-        raise PixivPolicyError("Pixiv 画师搜索结果格式异常")
-    allowed_ids = {
-        user_id for user_id in map(str, ordered_ids) if valid_pixiv_id(user_id)
-    }
-    rows = users.values() if isinstance(users, dict) else users
-    normalized_rows = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        row_id = str(row.get("id") or row.get("userId") or "")
-        if row_id in allowed_ids:
-            normalized_rows.append(row)
-    return normalized_rows
-
-
-def resolve_author_user(
-    author: str,
-    *,
-    cancel_event: threading.Event | None = None,
-) -> tuple[str, str]:
-    raise_if_search_cancelled(cancel_event)
-    cache_key = str(author).strip().casefold()
-    now = time.monotonic()
-    with AUTHOR_RESOLUTION_CACHE_LOCK:
-        cached = AUTHOR_RESOLUTION_CACHE.pop(cache_key, None)
-        if cached is not None and cached[0] > now:
-            AUTHOR_RESOLUTION_CACHE[cache_key] = cached
-            return cached[1], cached[2]
-    body = search_pixiv_json(build_user_search_url(author), cancel_event).get("body") or {}
-    rows = _author_rows_from_payload(body)
-    target = str(author).strip().casefold()
-    matches = [
-        row for row in rows
-        if str(row.get("name") or row.get("userName") or "").strip().casefold() == target
-    ]
-    if len(matches) > 1:
-        raise SearchInputError("找到多个同名作者，请先选择作者或使用 UID 搜索")
-    exact = matches[0] if matches else None
-    if exact is None:
-        raise SearchInputError(f"未找到名称完全匹配“{author}”的 Pixiv 画师；可改用 uid:数字 精确搜索")
-    user_id = str(exact.get("userId") or exact.get("id") or "")
-    if not valid_pixiv_id(user_id):
-        raise SearchInputError("Pixiv 未返回有效的画师用户 ID")
-    resolved_name = str(exact.get("name") or exact.get("userName") or author)
-    with AUTHOR_RESOLUTION_CACHE_LOCK:
-        for key, row in list(AUTHOR_RESOLUTION_CACHE.items()):
-            if row[0] <= now:
-                AUTHOR_RESOLUTION_CACHE.pop(key, None)
-        AUTHOR_RESOLUTION_CACHE[cache_key] = (
-            now + AUTHOR_RESOLUTION_TTL_SECONDS,
-            user_id,
-            resolved_name,
-        )
-        while len(AUTHOR_RESOLUTION_CACHE) > MAX_AUTHOR_RESOLUTION_CACHE:
-            AUTHOR_RESOLUTION_CACHE.popitem(last=False)
-    return user_id, resolved_name
+        APP_GALLERY.clear()
+        ARTWORKS.prune_search()
+        SEARCH.clear()
 
 
 def load_user_profile_ids(
@@ -2346,229 +1585,64 @@ def search_user_results(
     raise_if_search_cancelled(cancel_event)
     resolve_source_modes(scope, authorized=authorized)
     if query_kind == "author":
-        user_id, resolved_name = (
-            resolve_author_user(target)
-            if cancel_event is None
-            else resolve_author_user(target, cancel_event=cancel_event)
-        )
+        user_id, resolved_name = ARTISTS.resolve(target, cancel_event=cancel_event)
     else:
         user_id, resolved_name = target, ""
-    page = max(1, int(page))
-    session_key = (
-        "user", query_kind, target.casefold(), user_id,
-        scope, work_type, bool(include_ai), bool(fuzzy),
+    window = WebSearchPage(
+        sessions=SEARCH, normalize=normalize_search_item, scope=scope, page=max(1, int(page)),
+        work_type=work_type, include_ai=include_ai, fuzzy=fuzzy, epoch=authorization_epoch,
+        date_range=date_range, snapshot_id=snapshot_id, cancel_event=cancel_event,
+        prefetch=prefetch, prefetch_ahead=prefetch_ahead,
     )
-    if authorization_epoch is not None:
-        session_key += (("account", authorization_epoch),)
-    if date_range is not None:
-        session_key += (date_range,)
-    if snapshot_id:
-        session_key += (("snapshot", snapshot_id),)
-    desired_items = prefetch_item_count(
-        page, per_page=SEARCH_PER_PAGE, ahead=prefetch_ahead if prefetch else 0,
-    )
+    return window.artist(query_kind, target, user_id, resolved_name,
+                         load_ids=load_user_profile_ids, load_works=load_user_profile_works)
 
-    with locked_search_session(session_key, cancel_event):
-        raise_if_search_cancelled(cancel_event)
-        session = _touch_search_session(session_key)
+
+def check_search_revision(revision):
+    if revision != AUTH_METHOD.web_search_revision:
+        raise AccountError("search_source", "检索方式已更改，请从第一页重新搜索。")
+
+
+def search_web_tags(window, text, modes, authorize_images, revision):
+    """Borrow only a confirmed same-account cookie for the typed tag reader."""
+    generation = window.epoch
+    previous_check = ACCOUNT_REQUEST_CHECK.get()
+
+    def check(owner=None):
+        checked = previous_check()
         with SEARCH_SESSION_LOCKS_GUARD:
-            assert_search_commit_allowed(session_key, session, authorization_epoch, cancel_event)
-            result_index = session.get("identityIndex")
-            if result_index is None:
-                result_index = session["identityIndex"] = SearchResultIndex()
-            window_end = int(session["baseIndex"]) + len(session["items"])
-            if ((page - 1) * SEARCH_PER_PAGE < int(session["baseIndex"])
-                    or min(desired_items, result_index.emitted_count) > window_end):
-                start = min(result_index.emitted_count, (max(1, page - SEARCH_KEEP_BEHIND) - 1) * SEARCH_PER_PAGE)
-                end = min(result_index.emitted_count, (page + SEARCH_PREFETCH_AHEAD) * SEARCH_PER_PAGE)
-                session["items"] = result_index.read_results(start, end)
-                session["baseIndex"] = start
-        if "profileIds" not in session or session.get("targetUserId") != user_id:
-            profile_ids = (
-                load_user_profile_ids(user_id, work_type=work_type)
-                if cancel_event is None
-                else load_user_profile_ids(user_id, work_type=work_type, cancel_event=cancel_event)
-            )
-            trace_artwork_rows("web-author", "upstream-index", profile_ids, mode=scope)
-            with SEARCH_SESSION_LOCKS_GUARD:
-                assert_search_commit_allowed(
-                    session_key, session, authorization_epoch, cancel_event,
-                )
-                session["profileIds"] = profile_ids
-                session["profileOffset"] = 0
-                session["targetUserId"] = user_id
-                session["artist"] = resolved_name
-        ids = session["profileIds"]
-        request_started = time.monotonic()
-        request_count = 0
-        while (
-            result_index.emitted_count < desired_items
-            and int(session["profileOffset"]) < len(ids)
-            and request_count < MAX_USER_SEARCH_REQUESTS
-            and time.monotonic() - request_started < MAX_USER_SEARCH_SECONDS
-        ):
-            raise_if_search_cancelled(cancel_event)
-            start = int(session["profileOffset"])
-            batch_ids = ids[start:start + 48]
-            raw_rows = (
-                load_user_profile_works(user_id, batch_ids)
-                if cancel_event is None
-                else load_user_profile_works(
-                    user_id, batch_ids, cancel_event=cancel_event,
-                )
-            )
-            raise_if_search_cancelled(cancel_event)
-            # Commit the cursor only after the request and basic response-shape
-            # validation succeed. Transient failures must retry this same batch.
-            request_count += 1
-            incoming: list[dict] = []
-            for raw in raw_rows:
-                try:
-                    candidate = normalize_search_item(
-                        raw, allow_r18=scope != "safe", logged_in=authorization_epoch is not None,
-                    )
-                except PixivPolicyError:
-                    continue
-                if candidate["userId"] != user_id:
-                    continue
-                if not matches_content_mode(candidate["restriction"],scope):
-                    continue
-                if work_type != "all" and candidate["workType"] != work_type:
-                    continue
-                if not include_ai and candidate["aiGenerated"]:
-                    continue
-                if date_range and not date_range.contains(candidate["date"]):
-                    continue
-                incoming.append(candidate)
-            if TRACE_PID in batch_ids:
-                trace_artwork_rows("web-author", "upstream", raw_rows, mode=scope, position=start)
-                trace_artwork_rows("web-author", "after-filter", incoming, mode=scope, position=start)
-            incoming.sort(key=_search_sort_key, reverse=True)
-            with SEARCH_SESSION_LOCKS_GUARD:
-                assert_search_commit_allowed(
-                    session_key, session, authorization_epoch, cancel_event,
-                )
-                committed = result_index.append_results(incoming)
-                session["items"].extend(committed)
-                # Row conversion is part of consuming this batch. Do not skip the
-                # IDs if an unexpected malformed field aborts conversion midway.
-                session["profileOffset"] = start + len(batch_ids)
+            if checked != generation:
+                assert_authorization_generation(generation)
+            check_search_revision(revision)
+            if owner is not None and _observe_web_policy(owner):
+                raise AccountError("settings_pending", "请先在网页模式核对 Pixiv 浏览设置。")
+        return generation
 
-        loaded = result_index.emitted_count
-        exhausted = int(session["profileOffset"]) >= len(ids)
-        budget_exhausted = not exhausted and (
-            request_count >= MAX_USER_SEARCH_REQUESTS
-            or time.monotonic() - request_started >= MAX_USER_SEARCH_SECONDS
-        )
-        complete_through = loaded // SEARCH_PER_PAGE
-        requested_page_start = (page - 1) * SEARCH_PER_PAGE
-        if loaded > requested_page_start:
-            complete_through = max(complete_through, page)
-        if (exhausted or budget_exhausted) and loaded:
-            complete_through = max(
-                complete_through,
-                (loaded + SEARCH_PER_PAGE - 1) // SEARCH_PER_PAGE,
-            )
-        page_rows = build_result_page_rows(
-            session["items"],
-            base_index=int(session["baseIndex"]),
-            current_page=page,
-            complete_through=complete_through,
-            per_page=SEARCH_PER_PAGE,
-            ahead=SEARCH_PREFETCH_AHEAD,
-        )
-        with SEARCH_SESSION_LOCKS_GUARD:
-            assert_search_commit_allowed(
-                session_key, session, authorization_epoch, cancel_event,
-            )
-            authorized_items, available_pages, preloaded_through = _publish_search_pages(
-                session_key, session, page, page_rows, authorization_epoch, prefetch=prefetch,
-            )
-        if authorization_epoch is not None:
-            try:
-                assert_authorization_generation(authorization_epoch)
-            except AuthorizationRevokedError:
-                _drop_search_session(session_key)
-                raise
-        artist = str(session.get("artist") or resolved_name or f"Pixiv 用户 {user_id}")
-        trace_artwork_rows("web-author", "result" if request_count else "cached-result",
-                           authorized_items, mode=scope, position=page)
-        return {
-            "tag": target, "tags": [], "label": artist,
-            "artist": artist, "searchType": query_kind, "targetUserId": user_id, "scope": scope,
-            "total": loaded, "reportedTotal": len(ids), "page": page,
-            "pages": available_pages[-1] if available_pages else 1,
-            "pageNumbers": available_pages, "availablePages": available_pages,
-            "preloadedThrough": preloaded_through,
-            "items": authorized_items, "perPage": SEARCH_PER_PAGE,
-            "hasMore": not exhausted or loaded > page * SEARCH_PER_PAGE,
-            "budgetExhausted": budget_exhausted, "truncatedDates": [],
-            "workType": work_type, "includeAi": bool(include_ai),
-            "mode": "pixiv-user-search",
-            "snapshotId": snapshot_id,
-        }
-
-
-class _ArtworkSearchResult(dict):
-    """Keep the detail's visibility proof with the PID result until delivery."""
-
-    def __init__(self, detail: ArtworkDetail | None, payload: dict):
-        super().__init__(payload)
-        self.detail = detail
-
-
-def search_artwork_result(
-    artwork_id: str, scope: str, page: int, work_type: str, include_ai: bool,
-    *, authorized: bool, authorization_epoch: int | None = None,
-    cancel_event: threading.Event | None = None,
-    date_range: SearchDateRange | None = None,
-    refresh: bool = False,
-) -> dict:
-    raise_if_search_cancelled(cancel_event)
-    resolve_source_modes(scope, authorized=authorized)
+    token = ACCOUNT_REQUEST_CHECK.set(check)
     try:
-        detail = read_pixiv_display_detail(
-            artwork_id,
-            allow_r18=scope in {"r18", "r18g", "all"},
-            authorization_epoch=authorization_epoch,
-            cancel_event=cancel_event,
-            require_thumb=True,
-            refresh=refresh,
-        )
-    except ArtworkRatingError:
-        detail = None
-    raise_if_search_cancelled(cancel_event)
-
-    item = detail.item if detail is not None else None
-    matches = item is not None and matches_content_mode(item.get("restriction"), scope)
-    if matches and work_type != "all" and item.get("workType") != work_type:
-        matches = False
-    if matches and not include_ai and bool(item.get("aiGenerated")):
-        matches = False
-    if matches and date_range and not date_range.contains(item.get("date") or ""):
-        matches = False
-
-    requested_page = max(1, int(page))
-    selected = [item] if matches and requested_page == 1 else []
-    if artwork_id == TRACE_PID:
-        trace_artwork_rows("pid", "detail", [item] if item is not None else [], mode=scope)
-        trace_artwork_rows("pid", "result", selected, mode=scope, position=requested_page)
-    label = str((item or {}).get("title") or f"Pixiv 作品 {artwork_id}")
-    return _ArtworkSearchResult(detail, {
-        "tag": artwork_id, "tags": [], "label": label,
-        "artist": str((item or {}).get("artist") or ""),
-        "searchType": "pid", "targetArtworkId": artwork_id, "scope": scope,
-        "total": int(matches), "reportedTotal": int(matches), "page": requested_page,
-        "pages": 1, "pageNumbers": [1], "availablePages": [1],
-        "preloadedThrough": 1, "items": selected, "perPage": SEARCH_PER_PAGE,
-        "hasMore": False, "budgetExhausted": False, "truncatedDates": [],
-        "workType": work_type, "includeAi": bool(include_ai),
-        "mode": "pixiv-artwork-search",
-    })
+        uid, value = verified_search_session(generation, window.cancel_event)
+        check(uid)
+        result = window.tags(text, modes, fetch=partial(search_pixiv_json, session_value=value),
+                             authorize_images=authorize_images, sort_source_generation=None,
+                             account_bound=True, search_revision=revision,
+                             check_source=partial(check_search_revision, revision))
+        check(uid)
+        result.update(searchSource="web", webSearchRevision=revision)
+        return result
+    except AccountError as error:
+        if error.kind not in {"reauth", "identity_mismatch"}:
+            raise
+        with credential_publication():
+            check()
+            AUTH_METHOD.set("app", web_search_scope="")
+        reason = "网页版和 App 登录的账号不同" if error.kind == "identity_mismatch" else "网页登录已失效"
+        raise AccountError("search_source", f"{reason}，已关闭网页检索。请用 App 重新搜索。") from error
+    finally:
+        ACCOUNT_REQUEST_CHECK.reset(token)
 
 
 def search_pixiv_results(
-    tag_query: str,
+    tag_query: str | SearchQuery,
     scope: str,
     page: int,
     work_type: str,
@@ -2585,6 +1659,8 @@ def search_pixiv_results(
     snapshot_id: str = "",
     authorize_images: bool = True,
     sort_source_generation: str | None = None,
+    search_source: str = "",
+    search_revision: int | None = None,
 ) -> dict:
     raise_if_search_cancelled(cancel_event)
     snapshot_id = parse_search_snapshot_id(snapshot_id)
@@ -2593,293 +1669,66 @@ def search_pixiv_results(
         raise AccountError("reauth", "请先在「我的账号」完成 App 授权，或选择网页登录")
     if work_type not in {"all", "illustration", "manga", "ugoira"}:
         raise SearchInputError("不支持的作品类型")
-    date_range = parse_search_date_range(start_date, end_date)
     query = parse_search_query(tag_query)
     if query.kind == "pid":
         result = search_artwork_result(
             query.value, scope, page, work_type, include_ai,
+            read_detail=read_pixiv_display_detail, check_cancelled=raise_if_search_cancelled, per_page=SEARCH_PER_PAGE,
             authorized=authorized,
             authorization_epoch=authorization_epoch,
             cancel_event=cancel_event,
-            date_range=date_range,
+            date_range=parse_search_date_range(start_date, end_date),
             refresh=app,
         )
         result["snapshotId"] = snapshot_id
         if app:
-            result["tag"] = tag_query
+            result["tag"] = query.original
         return result
-    if app:
-        generation = authorization_generation()
-        result = APP_GALLERY.search(tag_query, scope, page, work_type, include_ai, generation=generation, fuzzy=fuzzy,
-            start_date=start_date, end_date=end_date, snapshot_id=snapshot_id, cancel_event=cancel_event, prefetch=prefetch,
-            sort_source_generation=sort_source_generation)
+    typed_tags = query.kind == "tags" and work_type != "all" and sort_source_generation is None
+    with SEARCH_SESSION_LOCKS_GUARD:
+        if search_revision is not None:
+            check_search_revision(search_revision)
+        revision = AUTH_METHOD.web_search_revision
+        use_web = not app or (typed_tags and web_search_enabled())
+    if search_source and search_source != ("web" if use_web else "app"):
+        raise AccountError("search_source", "检索方式已更改，请从第一页重新搜索。")
+    if not use_web:
+        # A delayed search must never borrow the next login's account.
+        generation = authorization_epoch if authorization_epoch is not None else authorization_generation()
+        result = APP_GALLERY.search(
+            query, scope, page, work_type, include_ai,
+            generation=generation, fuzzy=fuzzy, start_date=start_date, end_date=end_date,
+            snapshot_id=snapshot_id, cancel_event=cancel_event, prefetch=prefetch,
+            sort_source_generation=sort_source_generation,
+        )
         if authorize_images:
-            _authorize_artwork_images(result["items"], authorization_epoch=generation, account_bound=True)
+            ARTWORKS.authorize_works(
+                result["items"], authorization_epoch=generation, account_bound=True,
+                search_session=("app", snapshot_id) if snapshot_id else None, search_page=page,
+            )
         assert_authorization_generation(generation)
+        if typed_tags:
+            check_search_revision(revision)
+            result.update(searchSource="app", webSearchRevision=revision)
         return result
+    date_range = parse_search_date_range(start_date, end_date)
     if query.kind in {"uid", "author"}:
-        kwargs = {
-            "authorized": authorized,
-            "fuzzy": fuzzy,
-            "authorization_epoch": authorization_epoch,
-        }
-        if cancel_event is not None:
-            kwargs["cancel_event"] = cancel_event
-        if prefetch:
-            kwargs["prefetch"] = True
-            kwargs["prefetch_ahead"] = prefetch_ahead
-        if date_range is not None:
-            kwargs["date_range"] = date_range
-        if snapshot_id:
-            kwargs["snapshot_id"] = snapshot_id
         return search_user_results(
-            query.kind, query.value, scope, page, work_type, include_ai, **kwargs,
+            query.kind, query.value, scope, page, work_type, include_ai, authorized=authorized,
+            fuzzy=fuzzy, authorization_epoch=authorization_epoch, cancel_event=cancel_event,
+            prefetch=prefetch, prefetch_ahead=prefetch_ahead, date_range=date_range, snapshot_id=snapshot_id,
         )
     modes = resolve_source_modes(scope, authorized=authorized)
-    tags = parse_search_tags(query.value)
-    max_aliases = max(
-        1,
-        min(8, MAX_HISTORY_SOURCES // max(1, len(tags) * len(modes))),
+    window = WebSearchPage(
+        sessions=SEARCH, normalize=normalize_search_item, scope=scope, page=max(1, int(page)),
+        work_type=work_type, include_ai=include_ai, fuzzy=fuzzy, epoch=authorization_epoch,
+        date_range=date_range, snapshot_id=snapshot_id, cancel_event=cancel_event,
+        prefetch=prefetch, prefetch_ahead=prefetch_ahead,
     )
-    tag_groups = build_search_tag_groups(
-        query.value,
-        fuzzy=fuzzy,
-        max_tags=len(tags),
-        max_aliases=max_aliases,
-    )
-    page = max(1, int(page))
-    session_key = ("tags", tag_groups, scope, work_type, bool(include_ai), bool(fuzzy))
-    if authorization_epoch is not None:
-        session_key += (("account", authorization_epoch),)
-    if date_range is not None:
-        session_key += (date_range,)
-    if snapshot_id:
-        session_key += (("snapshot", snapshot_id),)
-    desired_items = prefetch_item_count(
-        page, per_page=SEARCH_PER_PAGE, ahead=prefetch_ahead if prefetch else 0,
-    )
-
-    with locked_search_session(session_key, cancel_event):
-        raise_if_search_cancelled(cancel_event)
-        session = _touch_search_session(session_key)
-        with SEARCH_SESSION_LOCKS_GUARD:
-            assert_search_commit_allowed(session_key, session, authorization_epoch, cancel_event)
-            first_retained_page = int(session["baseIndex"]) // SEARCH_PER_PAGE + 1
-            result_index = session.get("identityIndex")
-            if result_index is not None and result_index.emitted_count and (
-                page < first_retained_page
-                or min(desired_items, result_index.emitted_count) > int(session["baseIndex"]) + len(session["items"])
-            ):
-                start = min(result_index.emitted_count, (max(1, page - SEARCH_KEEP_BEHIND) - 1) * SEARCH_PER_PAGE)
-                end = min(result_index.emitted_count, (page + SEARCH_PREFETCH_AHEAD) * SEARCH_PER_PAGE)
-                session["items"] = result_index.read_results(start, end)
-                session["baseIndex"] = start
-            elif page < first_retained_page:
-                _drop_search_session(session_key)
-                session = _touch_search_session(session_key)
-            if sort_source_generation and sort_source_generation != session["identity"]:
-                return {"sourceChanged": True, "sourceGeneration": session["identity"]}
-            absolute_loaded = result_index.emitted_count if result_index is not None else 0
-        budget = {"started": time.monotonic(), "requests": 0}
-        source_tags = tuple(dict.fromkeys(alias for group in tag_groups for alias in group))
-        sources = [(tag, mode) for tag in source_tags for mode in modes]
-        source_options = {"date_range": date_range} if date_range is not None else {}
-        if authorization_epoch is not None:
-            source_options["logged_in"] = True
-        initial_day = (date_range.end if date_range else datetime.now(timezone(timedelta(hours=9))).date()).isoformat()
-        literal_and = not fuzzy and len(tag_groups) > 1
-        session.setdefault("sourceBounds", {})
-        session.setdefault("sourceAnchors", {})
-        session["budgetExhausted"] = False
-        if session.get("identityIndex") is None:
-            session["identityIndex"] = SearchResultIndex()
-        rounds = 0
-        while absolute_loaded < desired_items and rounds < MAX_HISTORY_REQUESTS:
-            raise_if_search_cancelled(cancel_event)
-            with SEARCH_SESSION_LOCKS_GUARD:
-                assert_search_commit_allowed(session_key, session, authorization_epoch, cancel_event)
-                ready = session["identityIndex"].take_ready(
-                    _newest_unread_bound(session, sources, initial_day),
-                    max(60, desired_items - absolute_loaded),
-                )
-                session["items"].extend(ready)
-            absolute_loaded = session["identityIndex"].emitted_count
-            if absolute_loaded >= desired_items:
-                break
-            missing = desired_items - absolute_loaded
-            # Foreground reads only the useful page target. Background prefetch
-            # may over-read to absorb filtered rows without delaying first paint.
-            per_source = max(
-                SEARCH_PER_PAGE,
-                (missing * (2 if prefetch else 1) + len(sources) - 1) // len(sources),
-            )
-            incoming: list[dict] = []
-            source_commits: list[tuple[str, str, int]] = []
-            source_done: dict[tuple[str, str], bool] = {}
-            source_bounds: dict[tuple[str, str], tuple[str, int | None] | None] = {}
-            source_anchors = dict(session["sourceAnchors"])
-            round_budget_exhausted = False
-            round_truncated_dates: set[str] = set()
-            any_more = False
-            any_rows = False
-            cursor = int(session.get("sourceCursor", 0)) % len(sources)
-            ordered_sources = list(enumerate(sources))
-            ordered_sources = ordered_sources[cursor:] + ordered_sources[:cursor]
-            newest_bound = _newest_unread_bound(session, sources, initial_day)
-            pending_sources = [
-                entry for entry in ordered_sources
-                if not session["sourceDone"].get(entry[1])
-                and (newest_bound is None or _unread_bound_key(
-                    session["sourceBounds"].get(entry[1], (publication_day_upper_bound(initial_day), None))
-                ) == _unread_bound_key(newest_bound))
-            ]
-            next_source_cursor = cursor
-            for index, (source_index, (tag, mode)) in enumerate(pending_sources):
-                raise_if_search_cancelled(cancel_event)
-                source_key = (tag, mode)
-                if literal_and and mode in source_anchors and source_anchors[mode] != tag:
-                    source_done[source_key] = True
-                    source_bounds[source_key] = None
-                    continue
-                with SEARCH_SESSION_LOCKS_GUARD:
-                    absolute_offset = int(SEARCH_SOURCE_OFFSETS.get((session_key, tag, mode), 0))
-                requests_before = budget["requests"]
-                with _allocated_search_source_budget(budget, len(pending_sources) - index):
-                    if cancel_event is None:
-                        source = load_search_source(
-                            session_key, tag, mode, absolute_offset + per_source,
-                            mode == "r18", budget, **source_options,
-                        )
-                    else:
-                        source = load_search_source(
-                            session_key, tag, mode, absolute_offset + per_source,
-                            mode == "r18", budget, cancel_event=cancel_event, **source_options,
-                        )
-                if budget["requests"] > requests_before:
-                    next_source_cursor = (source_index + 1) % len(sources)
-                round_budget_exhausted = round_budget_exhausted or source["budgetExhausted"]
-                round_truncated_dates.update(source["truncatedDates"])
-                source_done[source_key] = not source["hasMore"]
-                next_offset = source.get("nextOffset")
-                if next_offset is None:
-                    next_offset = absolute_offset + len(source["rows"])
-                source_commits.append((tag, mode, max(absolute_offset, int(next_offset))))
-                any_more = any_more or source["hasMore"]
-                any_rows = any_rows or bool(source["rows"])
-                for candidate in source["rows"]:
-                    if work_type != "all" and candidate["workType"] != work_type:
-                        continue
-                    if not include_ai and candidate["aiGenerated"]:
-                        continue
-                    if matches_content_mode(candidate["restriction"],scope) and matches_tag_groups(candidate.get("tags") or [], tag_groups):
-                        incoming.append(candidate)
-                        if literal_and and mode not in source_anchors:
-                            # Every strict-AND match occurs in each literal tag
-                            # stream. Once one confirms the intersection, the
-                            # other streams in this scope are redundant.
-                            source_anchors[mode] = tag
-                if "upperBound" in source:
-                    source_bounds[source_key] = source["upperBound"]
-                elif not source["hasMore"]:
-                    source_bounds[source_key] = None
-                elif source["rows"]:
-                    source_bounds[source_key] = min(map(_search_sort_key, source["rows"]))
-                else:
-                    source_bounds[source_key] = session["sourceBounds"].get(source_key, (publication_day_upper_bound(initial_day), None))
-                if literal_and and mode in source_anchors:
-                    for other_tag, other_mode in sources:
-                        if other_mode == mode and other_tag != source_anchors[mode]:
-                            source_done[(other_tag, other_mode)] = True
-                            source_bounds[(other_tag, other_mode)] = None
-            incoming.sort(key=_search_sort_key, reverse=True)
-            with SEARCH_SESSION_LOCKS_GUARD:
-                assert_search_commit_allowed(
-                    session_key, session, authorization_epoch, cancel_event,
-                )
-                # The source can only advance after its rows are in the index.
-                session["identityIndex"].add(incoming)
-                session["budgetExhausted"] = (
-                    session["budgetExhausted"] or round_budget_exhausted
-                )
-                session["truncatedDates"].update(round_truncated_dates)
-                session["sourceDone"].update(source_done)
-                session["sourceBounds"].update(source_bounds)
-                session["sourceAnchors"] = source_anchors
-                session["sourceCursor"] = next_source_cursor
-                for source_tag, source_mode, next_offset in source_commits:
-                    SEARCH_SOURCE_OFFSETS[(session_key, source_tag, source_mode)] = next_offset
-                ready = session["identityIndex"].take_ready(
-                    _newest_unread_bound(session, sources, initial_day),
-                    max(60, desired_items - absolute_loaded),
-                )
-                session["items"].extend(ready)
-            for source_tag, source_mode, _next_offset in source_commits:
-                _trim_history_source(session_key, source_tag, source_mode)
-            absolute_loaded = session["identityIndex"].emitted_count
-            rounds += 1
-            if not any_rows or (not any_more and not incoming):
-                break
-            if budget["requests"] >= MAX_HISTORY_REQUESTS:
-                session["budgetExhausted"] = True
-                break
-
-        has_more = any(not session["sourceDone"].get(source) for source in sources) or bool(session["identityIndex"].pending_count)
-        session["budgetExhausted"] = bool(has_more and absolute_loaded < desired_items)
-        ordering_pending = bool(absolute_loaded < desired_items and session["identityIndex"].pending_count
-                                and _newest_unread_bound(session, sources, initial_day) is not None)
-
-        absolute_result_count = session["identityIndex"].emitted_count
-        complete_through = absolute_result_count // SEARCH_PER_PAGE
-        requested_page_start = (page - 1) * SEARCH_PER_PAGE
-        if absolute_result_count > requested_page_start:
-            complete_through = max(complete_through, page)
-        if (session["budgetExhausted"] or not has_more) and absolute_result_count:
-            complete_through = max(
-                complete_through,
-                (absolute_result_count + SEARCH_PER_PAGE - 1) // SEARCH_PER_PAGE,
-            )
-        page_rows = build_result_page_rows(
-            session["items"],
-            base_index=int(session["baseIndex"]),
-            current_page=page,
-            complete_through=complete_through,
-            per_page=SEARCH_PER_PAGE,
-            ahead=SEARCH_PREFETCH_AHEAD,
-        )
-        with SEARCH_SESSION_LOCKS_GUARD:
-            assert_search_commit_allowed(
-                session_key, session, authorization_epoch, cancel_event,
-            )
-            has_more = (absolute_result_count > page * SEARCH_PER_PAGE
-                        or any(not session["sourceDone"].get(source) for source in sources)
-                        or bool(session["identityIndex"].pending_count))
-            authorized_items, available_pages, preloaded_through = _publish_search_pages(
-                session_key, session, page, page_rows, authorization_epoch,
-                prefetch=prefetch, authorize_images=authorize_images,
-            )
-        if authorization_epoch is not None:
-            try:
-                assert_authorization_generation(authorization_epoch)
-            except AuthorizationRevokedError:
-                _drop_search_session(session_key)
-                raise
-        return {
-            "tag": "；".join(tags), "tags": list(tags), "tagGroups": [list(group) for group in tag_groups], "scope": scope,
-            "total": session["identityIndex"].emitted_count, "reportedTotal": None,
-            "page": page, "pages": available_pages[-1] if available_pages else 1,
-            "pageNumbers": available_pages, "availablePages": available_pages,
-            "preloadedThrough": preloaded_through,
-            "items": authorized_items, "perPage": SEARCH_PER_PAGE, "hasMore": has_more,
-            "budgetExhausted": bool(session["budgetExhausted"]),
-            "orderingPending": ordering_pending,
-            "truncatedDates": sorted(session["truncatedDates"], reverse=True),
-            "workType": work_type, "includeAi": bool(include_ai), "fuzzy": bool(fuzzy),
-            "snapshotId": snapshot_id,
-            **({"sourceGeneration": session["identity"]} if sort_source_generation is not None else {}),
-            "mode": "pixiv-authorized-all" if scope == "all" else (
-                "pixiv-authorized-" + scope if scope in RESTRICTED_CONTENT else "pixiv-public-history"
-            ),
-        }
+    if app:
+        return search_web_tags(window, query.value, modes, authorize_images, revision)
+    return window.tags(query.value, modes, fetch=search_pixiv_json, authorize_images=authorize_images,
+                       sort_source_generation=sort_source_generation)
 
 
 def _read_pixiv_detail(
@@ -2898,7 +1747,7 @@ def _read_pixiv_detail(
         key += (object(),)
 
     def load(event):
-        publication = _claim_detail_publication(artwork_id)
+        publication = ARTWORKS.claim(artwork_id)
         try:
             return _fetch_pixiv_detail(
                 artwork_id, allow_r18, method=method, generation=generation,
@@ -2911,7 +1760,7 @@ def _read_pixiv_detail(
             with SEARCH_SESSION_LOCKS_GUARD:
                 assert_read_current(event, generation, authorization_epoch)
                 if browsing == BROWSING_GENERATION:
-                    _withdraw_detail(artwork_id, publication)
+                    ARTWORKS.withdraw(artwork_id, publication)
             raise
 
     try:
@@ -2922,7 +1771,7 @@ def _read_pixiv_detail(
     except PreviewBusyError as exc:
         raise RequestDeferredError("request_queue", 2) from exc
     if authorization_generation() != generation:
-        raise AuthorizationRevokedError("Pixiv 账户状态已变更，请重新打开作品")
+        raise AuthorizationRevokedError("Pixiv 账号状态已更改，请重新打开作品")
     if browsing != BROWSING_GENERATION:
         raise AccountError("content_changed", "浏览设置已更新，请重新打开作品")
     return item
@@ -2936,7 +1785,7 @@ def _fetch_pixiv_detail(
     generation: int,
     browsing: int,
     authorization_epoch: int | None,
-    publication: tuple[_DetailPublication, int],
+    publication: tuple[DetailPublication, int],
     cancel_event: threading.Event | None = None,
     network_timeout: float = 90,
 ) -> ArtworkDetail:
@@ -2946,7 +1795,7 @@ def _fetch_pixiv_detail(
         with SEARCH_SESSION_LOCKS_GUARD:
             assert_read_current(cancel_event, generation, authorization_epoch)
             if browsing == BROWSING_GENERATION:
-                _withdraw_detail(artwork_id, publication, audience=(rating, login_only))
+                ARTWORKS.withdraw(artwork_id, publication, audience=(rating, login_only))
 
     if method == "app":
         check_app_request(generation, cancel_event)
@@ -2989,16 +1838,17 @@ def _fetch_pixiv_detail(
         owner.check_visible(revision)
         if revision < owner.published and owner.audience != (normalized["restriction"], login_only):
             raise SearchCancelledError("作品可见性已由更新的请求确认")
-        item = authorize_item_images(
-            normalized, authorization_epoch=epoch, account_bound=method == "app", verified_detail=True,
+        ARTWORKS.authorize_works(
+            [normalized], authorization_epoch=epoch, account_bound=method == "app", verified_detail=True,
         )
         try:
             raise_if_search_cancelled(cancel_event)
         except (SearchCancelledError, AccountError):
-            revoke_item_image_tokens(item)
+            ARTWORKS.revoke(normalized)
             raise
-        return cache_pixiv_item(item, download_urls=sources, authorization_epoch=epoch,
-                                browsing_generation=browsing, publication=publication)
+        return ARTWORKS.store(ArtworkDetail(
+            normalized, sources, epoch, browsing, time.monotonic() + 3600, publication,
+        ))
 
 
 class UgoiraSourceChangedError(PixivPolicyError):
@@ -3253,10 +2103,11 @@ def _stage_ugoira_source(
 
 
 def stage_artwork_groups(
-    plan: DownloadPlan, staging_root: Path, staged: list[PublishedFileOwnership], *,
-    resolve: Callable, cancel_event: threading.Event | None, lookahead: Callable[[], None] | None,
+    session: DownloadSession, plan: DownloadPlan, staging_root: Path, staged: list[PublishedFileOwnership], *,
+    resolve: Callable,
 ) -> list[DownloadGroup]:
     """Prepare sources concurrently and order the staged files in selection order."""
+    cancel_event = session.cancel
     selected: dict[int, DownloadGroup] = {}
 
     def expand(index, detail, stop):
@@ -3296,8 +2147,8 @@ def stage_artwork_groups(
         first = len(staged)
         if page is None:
             source, meta, zip_url = source_data
-            if lookahead is not None:
-                lookahead()
+            if plan.batch and len(plan.groups) == 1:
+                start_animation_lookahead(session, plan)
             _stage_ugoira_source(
                 detail.item, group.directory, staging_root, source, meta, zip_url,
                 staged=staged, authorization_epoch=detail.authorization_epoch, ugoira_format=group.output_format,
@@ -3337,7 +2188,7 @@ def download_authorization(expected: DownloadIdentity | None = None):
         authorized, epoch = validated_authorization()
         identity = DownloadIdentity(workspace_scope(), AUTHORIZATION_GENERATION, authorized, epoch)
         if expected is not None and expected != identity:
-            raise AuthorizationRevokedError("Pixiv 账户状态已变更，请重新确认下载")
+            raise AuthorizationRevokedError("Pixiv 账号状态已更改，请重新确认下载")
         yield identity
 
 
@@ -3404,47 +2255,6 @@ def start_animation_lookahead(session: DownloadSession, plan: DownloadPlan):
         HTTP_LOG.info("download lookahead skipped category=%s", type(exc).__name__)
 
 
-def publish_download(session: DownloadSession, plan: DownloadPlan) -> tuple[list[DownloadGroup], list[str], bool]:
-    cancel_event = session.cancel
-
-    def resolve(artwork_id, stop):
-        raise_if_search_cancelled(stop)
-        HTTP_LOG.info("download artwork=%s stage=detail", artwork_id)
-        session.check_head()
-        detail = read_pixiv_download_detail(
-            artwork_id, allow_r18=session.identity.authorized, authorization_epoch=session.identity.epoch,
-            cancel_event=stop, network_timeout=90,
-        )
-        if str(detail.item["id"]) != artwork_id:
-            raise PixivPolicyError("下载详情与请求的作品不符")
-        return detail
-
-    prefix = ".moku-batch-" if plan.batch else ".moku-single-"
-    staging = secure_staging_directory(plan.root, prefix=prefix)
-    with staging as staging_root, ExitStack() as locks:
-        with owned_staging_batch() as staged:
-            groups = stage_artwork_groups(
-                plan, staging_root, staged, resolve=resolve, cancel_event=cancel_event,
-                lookahead=(lambda: start_animation_lookahead(session, plan))
-                          if plan.batch and len(plan.groups) == 1 else None,
-            )
-            raise_if_search_cancelled(cancel_event)
-            # Hold the final authorization check through the local commit.
-            # Until it succeeds the staging context owns every file.
-            locks.enter_context(credential_publication())
-            session.check_head()
-            for group in groups:
-                if group.pages:
-                    group.detail.check_download()
-
-        # The publisher now owns the whole batch, including rollback.
-        saved = publish_staged_files(
-            staging_root, staged, save_root=plan.root, staging_locked=True, public_paths=True,
-            before_publish=lambda: begin_download_publication(lambda: raise_if_search_cancelled(cancel_event)),
-        )
-    return groups, saved, staging.cleanup_pending
-
-
 def execute_download(session: DownloadSession, data: dict, *, batch: bool) -> tuple[dict, int]:
     try:
         plan = DownloadPlan.from_request(data, batch=batch, default_root=DOWNLOADS)
@@ -3452,7 +2262,10 @@ def execute_download(session: DownloadSession, data: dict, *, batch: bool) -> tu
         return {"error": str(exc)}, 400
 
     try:
-        groups, saved, cleanup_pending = publish_download(session, plan)
+        groups, saved, cleanup_pending = publish_download(
+            session, plan, read_detail=read_pixiv_download_detail, stage=stage_artwork_groups,
+            check=raise_if_search_cancelled, credential_publication=credential_publication,
+        )
     except AuthorizationRevokedError as exc:
         return {"error": str(exc)}, 403
     except UgoiraExportError as exc:
@@ -3637,46 +2450,11 @@ class Handler(SimpleHTTPRequestHandler):
         if self._reject_untrusted_api_get(request.path):
             return
         if request.path in {"/", "/index.html"}:
-            page = (WEB / "index.html").read_bytes()
-            try:
-                theme = CLOUD_STATE.preferences(None)["themeMode"]
-            except (OSError, sqlite3.Error, ValueError):
-                HTTP_LOG.warning("Unable to load startup theme", exc_info=True)
-                theme = "system"
-            page = page.replace(b'data-theme-mode="system"', f'data-theme-mode="{theme}"'.encode("ascii"), 1)
-            return self.send_bytes(page, "text/html; charset=utf-8", "no-store")
+            return self._get_index()
         if request.path.startswith("/api/source-search/"):
-            try:
-                query = urllib.parse.parse_qs(request.query)
-                if request.path == "/api/source-search/settings":
-                    return self.send_json(SOURCE_SEARCH.settings())
-                if request.path == "/api/source-search/cache-state":
-                    return self.send_json(SOURCE_SEARCH.cache_state())
-                if request.path == "/api/source-search/job":
-                    return self.send_json(SOURCE_SEARCH.snapshot(query.get("id", [""])[0]))
-                if request.path == "/api/source-search/receipt":
-                    return self.send_json(SOURCE_SEARCH.receipt(query.get("requestId", [""])[0]))
-                if request.path == "/api/source-search/image":
-                    return SOURCE_SEARCH.image(query.get("token", [""])[0], deliver=lambda raw, publication:
-                        self.send_bytes(raw, "image/jpeg", "no-store", publication=publication))
-                return self.send_json({"error": "not found"}, 404)
-            except SourceSearchError as exc:
-                return self.send_json({"error": str(exc)}, exc.status)
-            except OSError:
-                return self.send_json({"error": "无法读取搜图配置或凭据，请检查本机权限"}, 500)
+            return self._get_source_search(request)
         if request.path == "/api/health":
-            payload = {
-                "ok": True,
-                "applicationId": APPLICATION_ID,
-                "codeGeneration": CODE_GENERATION,
-                "instanceId": INSTANCE_ID,
-                "protocolVersion": PROTOCOL_VERSION,
-                "version": __version__,
-                "animationFormats": export_formats(),
-            }
-            if health_request_may_disclose_token(self):
-                payload["requestToken"] = REQUEST_TOKEN
-            return self.send_json(payload)
+            return self._get_health()
         if request.path == "/api/updates":
             return self.send_json(APP_UPDATES.snapshot())
         if request.path in {"/api/settings", "/api/cloud/state"}:
@@ -3695,85 +2473,22 @@ class Handler(SimpleHTTPRequestHandler):
             except OSError:
                 return self.send_json({"error": "无法读取使用说明记录，请检查资料目录"}, 500)
         if request.path == "/api/status":
-            try:
-                policy = REQUEST_COORDINATOR.snapshot()
-                auth = auth_status_snapshot()
-            except (PixivPolicyError, OSError, sqlite3.Error) as exc:
-                return self.send_json({"error": str(exc)}, 503)
-            logged_in = bool(auth["loggedIn"])
-            return self.send_json({
-                **auth,
-                "mode": "pixiv-authorized" if logged_in else "pixiv-public",
-                "authAvailable": True,
-                "r18Available": logged_in and auth["browsingPolicyStatus"] == "ready",
-                "message": "Pixiv 本机授权会话" if logged_in else "Pixiv 公开全年龄模式",
-                "network": public_network_state(windows_proxy_state()),
-                "requestPolicy": {**policy, "browserProfile": getattr(PIXIV_OPENER, "profile", "compatibility")},
-            })
+            return self._get_status()
         if request.path == "/api/library/statistics":
-            query = urllib.parse.parse_qs(request.query)
-            try:
-                raw_year = query.get("year", [None])[0]
-                year = int(raw_year) if raw_year is not None else None
-                result = DOWNLOAD_HISTORY.statistics(year=year)
-            except ValueError:
-                return self.send_json({"error": "统计年份或记录日期无效"}, 400)
-            except (OSError, sqlite3.Error):
-                return self.send_json({"error": "无法读取本机下载统计，请检查资料目录"}, 500)
-            return self.send_json(result)
+            return self.send_json(*statistics_response(DOWNLOAD_HISTORY, request.query))
         if request.path == "/api/library/history":
-            query = urllib.parse.parse_qs(request.query)
-            try:
-                page = int(query.get("page", ["1"])[0])
-                text = query.get("query", [""])[0]
-                if not 1 <= page <= 100000 or len(text) > 120:
-                    raise ValueError("invalid pagination")
-            except ValueError:
-                return self.send_json({"error": "历史页码或搜索内容无效"}, 400)
-            try:
-                result = DOWNLOAD_HISTORY.list(page=page, query=text)
-            except (OSError, ValueError, sqlite3.Error):
-                return self.send_json({"error": "无法读取本机下载历史，请检查资料目录"}, 500)
-            return self.send_json(result)
+            return self.send_json(*history_response(DOWNLOAD_HISTORY, request.query))
         if request.path == "/api/library/catalog":
-            ids = urllib.parse.parse_qs(request.query).get("ids", [""])[0].split(",")
-            if len(ids) > 100 or any(not id.isdigit() or len(id) > 30 for id in ids):
-                return self.send_json({"error": "作品 ID 无效"}, 400)
-            try:
-                pages = LOCAL_CATALOG.downloaded_pages_many(ids)
-                return self.send_json({"pages": {id: sorted(found) for id, found in pages.items()}})
-            except (OSError, ValueError, sqlite3.Error):
-                return self.send_json({"error": "无法检查已下载的文件"}, 500)
+            return self.send_json(*catalog_response(LOCAL_CATALOG, request.query))
         if request.path == "/api/workspace":
-            try:
-                with SEARCH_SESSION_LOCKS_GUARD:
-                    generation = authorization_generation()
-                    scope, prior_scope = workspace_ownership()
-                result = WORKSPACE_STORE.load(scope)
-            except (OSError, ValueError, sqlite3.Error):
-                return self.send_json({"error": "无法读取采集篮和未完成任务"}, 500)
-            with SEARCH_SESSION_LOCKS_GUARD:
-                if generation != authorization_generation() or scope != workspace_scope():
-                    return self.send_json({"error": "Pixiv 账户状态已变更，请重新读取采集篮"}, 409)
-                result["authorizationGeneration"] = generation
-                result["priorScope"] = prior_scope
-                return self.send_json(result)
+            return self._get_workspace()
         if request.path == "/api/network/policy":
             try:
                 return self.send_json(REQUEST_COORDINATOR.snapshot())
             except (PixivPolicyError, OSError) as exc:
                 return self.send_json({"error": str(exc)}, 503)
         if request.path == "/api/network/diagnose":
-            state = windows_proxy_state()
-            try:
-                selected_proxy = refresh_network_opener()
-            except PIXIV_OPERATION_ERRORS as exc:
-                return self.send_json(pixiv_error_payload("网络检测", exc), 502)
-            checks = run_network_diagnostic_checks()
-            result = public_network_state(state, selected_proxy=selected_proxy)
-            result["checks"] = checks
-            result["summary"] = human_network_summary(state, selected_proxy, checks)
-            return self.send_json(result)
+            return self._get_network_diagnosis()
         if request.path.startswith("/api/pixiv/"):
             try:
                 ensure_network_opener_current()
@@ -3794,11 +2509,99 @@ class Handler(SimpleHTTPRequestHandler):
             return self._get_pixiv_image(request)
         super().do_GET()
 
-    def _get_pixiv_artist(self, request, match):
-        query = urllib.parse.parse_qs(request.query)
-        request_id = query.get("requestId", [""])[0].strip() or secrets.token_urlsafe(24)
+    def _get_index(self):
+        page = (WEB / "index.html").read_bytes()
         try:
-            page = int(query.get("page", ["1"])[0])
+            theme = CLOUD_STATE.preferences(None)["themeMode"]
+        except (OSError, sqlite3.Error, ValueError):
+            HTTP_LOG.warning("Unable to load startup theme", exc_info=True)
+            theme = "system"
+        page = page.replace(b'data-theme-mode="system"', f'data-theme-mode="{theme}"'.encode("ascii"), 1)
+        return self.send_bytes(page, "text/html; charset=utf-8", "no-store")
+
+    def _get_source_search(self, request):
+        try:
+            query = query_values(request.query)
+            if request.path == "/api/source-search/settings":
+                return self.send_json(SOURCE_SEARCH.settings())
+            if request.path == "/api/source-search/cache-state":
+                return self.send_json(SOURCE_SEARCH.cache_state())
+            if request.path == "/api/source-search/job":
+                return self.send_json(SOURCE_SEARCH.snapshot(query.get("id", "")))
+            if request.path == "/api/source-search/receipt":
+                return self.send_json(SOURCE_SEARCH.receipt(query.get("requestId", "")))
+            if request.path == "/api/source-search/image":
+                return SOURCE_SEARCH.image(query.get("token", ""), deliver=lambda raw, publication:
+                    self.send_bytes(raw, "image/jpeg", "no-store", publication=publication))
+            return self.send_json({"error": "not found"}, 404)
+        except SourceSearchError as exc:
+            return self.send_json({"error": str(exc)}, exc.status)
+        except OSError:
+            return self.send_json({"error": "无法读取搜图设置或 API Key，请检查本机访问权限。"}, 500)
+
+    def _get_health(self):
+        payload = {
+            "ok": True,
+            "applicationId": APPLICATION_ID,
+            "codeGeneration": CODE_GENERATION,
+            "instanceId": INSTANCE_ID,
+            "protocolVersion": PROTOCOL_VERSION,
+            "version": __version__,
+            "animationFormats": export_formats(),
+        }
+        if health_request_may_disclose_token(self):
+            payload["requestToken"] = REQUEST_TOKEN
+        return self.send_json(payload)
+
+    def _get_status(self):
+        try:
+            policy = REQUEST_COORDINATOR.snapshot()
+            auth = auth_status_snapshot()
+        except (PixivPolicyError, OSError, sqlite3.Error) as exc:
+            return self.send_json({"error": str(exc)}, 503)
+        logged_in = bool(auth["loggedIn"])
+        return self.send_json({
+            **auth,
+            "mode": "pixiv-authorized" if logged_in else "pixiv-public",
+            "authAvailable": True,
+            "r18Available": logged_in and auth["browsingPolicyStatus"] == "ready",
+            "message": "Pixiv 本机授权会话" if logged_in else "Pixiv 公开全年龄模式",
+            "network": public_network_state(windows_proxy_state()),
+            "requestPolicy": {**policy, "browserProfile": getattr(PIXIV_OPENER, "profile", "compatibility")},
+        })
+
+    def _get_workspace(self):
+        try:
+            with SEARCH_SESSION_LOCKS_GUARD:
+                generation = authorization_generation()
+                scope, prior_scope = workspace_ownership()
+            result = WORKSPACE_STORE.load(scope)
+        except (OSError, ValueError, sqlite3.Error):
+            return self.send_json({"error": "无法读取采集篮和未完成任务"}, 500)
+        with SEARCH_SESSION_LOCKS_GUARD:
+            if generation != authorization_generation() or scope != workspace_scope():
+                return self.send_json({"error": "Pixiv 账号状态已更改，请重新读取采集篮"}, 409)
+            result["authorizationGeneration"] = generation
+            result["priorScope"] = prior_scope
+            return self.send_json(result)
+
+    def _get_network_diagnosis(self):
+        state = windows_proxy_state()
+        try:
+            selected_proxy = refresh_network_opener()
+        except PIXIV_OPERATION_ERRORS as exc:
+            return self.send_json(pixiv_error_payload("网络检测", exc), 502)
+        checks = run_network_diagnostic_checks()
+        result = public_network_state(state, selected_proxy=selected_proxy)
+        result["checks"] = checks
+        result["summary"] = human_network_summary(state, selected_proxy, checks)
+        return self.send_json(result)
+
+    def _get_pixiv_artist(self, request, match):
+        query = query_values(request.query)
+        request_id = query.get("requestId", "").strip() or secrets.token_urlsafe(24)
+        try:
+            page = int(query.get("page", "1"))
         except ValueError as exc:
             return self.send_json({"error": str(exc)}, 400)
         try:
@@ -3812,9 +2615,9 @@ class Handler(SimpleHTTPRequestHandler):
                 generation = lease.generation
                 cancel_event = lease.cancel_event
                 kind = "candidates" if match is None else "overview" if match.group(2) else "profile"
-                target = query.get("name", [""])[0] if match is None else match.group(1)
+                target = query.get("name", "") if match is None else match.group(1)
                 options = dict(generation=generation, page=page, cancel_event=cancel_event,
-                               refresh=query.get("refresh", [""])[0] == "1")
+                               refresh=query.get("refresh", "") == "1")
                 if AUTH_METHOD.get() == "app":
                     result = APP_GALLERY.artist(kind, target, **options)
                 else:
@@ -3822,13 +2625,13 @@ class Handler(SimpleHTTPRequestHandler):
                 if authorization_generation() != generation:
                     raise AuthorizationRevokedError("作者读取期间账号已变更，请重试")
                 if kind == "overview":
-                    _authorize_artwork_images(
+                    ARTWORKS.authorize_works(
                         result["featured"], authorization_epoch=lease.authorization_epoch,
                         account_bound=lease.authorization_epoch is not None,
                     )
                 else:
                     profiles = result["candidates"] if kind == "candidates" else [result]
-                    _authorize_profile_images(profiles, ("avatar", "background"), id_key="userId", id_prefix="artist:")
+                    ARTWORKS.authorize_profiles(profiles, ("avatar", "background"), id_key="userId", id_prefix="artist:")
                 if authorization_generation() != generation:
                     raise AuthorizationRevokedError("作者读取期间账号已变更，请重试")
                 return self.send_json(result, before_send=lease.check)
@@ -3844,12 +2647,12 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(pixiv_error_payload("作者资料", exc), 502)
 
     def _cloud_generation(self, data):
-        connected, generation = validated_authorization()
+        connected, generation, current = read_authorization_snapshot()
         expected = data.get("authorizationGeneration")
-        if type(expected) is not int or expected != authorization_generation():
+        if type(expected) is not int or expected != current:
             raise AccountError("revoked", "账号已改变，请重新打开操作选项")
         if not connected:
-            raise AccountError("reauth", "请先在我的账号登录")
+            raise AccountError("reauth", "请先在「我的账号」中登录")
         return generation
 
     def _get_cloud(self, request):
@@ -3861,13 +2664,13 @@ class Handler(SimpleHTTPRequestHandler):
                 if generation != authorization_generation():
                     raise AccountError("revoked", "账号已改变，请重新读取设置")
                 return self.send_json({**result, "authorizationGeneration": generation})
-            query = urllib.parse.parse_qs(request.query)
-            works, authors = (list(dict.fromkeys(filter(None, query.get(key, [""])[0].split(",")))) for key in ("works", "authors"))
+            query = query_values(request.query)
+            works, authors = (list(dict.fromkeys(filter(None, query.get(key, "").split(",")))) for key in ("works", "authors"))
             if len(works) + len(authors) > 240 or any(not valid_pixiv_id(value) for value in works + authors):
                 raise ValueError("作品或作者 ID 无效")
             connected, generation = validated_authorization()
             if not connected:
-                raise AccountError("reauth", "请先在我的账号登录")
+                raise AccountError("reauth", "请先在「我的账号」中登录")
             owner, method = CLOUD.context(generation)
             with CLOUD.publication(generation, owner, method) as clear_revision:
                 result = CLOUD_STATE.many(owner, method, works, authors)
@@ -3921,9 +2724,9 @@ class Handler(SimpleHTTPRequestHandler):
             if not connected:
                 raise AccountError("reauth", "请先在登录管理中完成网页登录。")
             if AUTH_METHOD.get() != "web":
-                raise AccountError("web_required", "此项需网页登录，请在登录管理中选择网页登录。")
+                raise AccountError("web_required", "请在「登录管理」中切换到「网页登录」，再修改这些选项。")
             ensure_network_opener_current()
-            refresh = urllib.parse.parse_qs(request.query).get("refresh", [""])[0] == "1"
+            refresh = query_values(request.query).get("refresh", "") == "1"
             return self._send_display_settings(WEB_DISPLAY_SETTINGS.read(generation, refresh=refresh))
         except (ValueError, sqlite3.Error, OSError, PixivPolicyError) as error:
             return self._cloud_error(error)
@@ -3932,22 +2735,18 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             generation = self._cloud_generation(data)
             if AUTH_METHOD.get() != "web":
-                raise AccountError("web_required", "此项需网页登录，请在登录管理中选择网页登录。")
+                raise AccountError("web_required", "请在「登录管理」中切换到「网页登录」，再修改这些选项。")
             ensure_network_opener_current()
             return self._send_display_settings(WEB_DISPLAY_SETTINGS.change(generation, data.get("key"), data.get("value")))
         except (ValueError, sqlite3.Error, OSError, PixivPolicyError) as error:
             return self._cloud_error(error)
 
     def _post_cloud(self, data):
-        action = urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1]
+        action = self.post_target.path.rsplit("/", 1)[-1]
         publication = None
         try:
             if action == "settings":
-                changes = validate_preferences(data.get("settings"))
-                stamp = data.get("expectedNamingStamp")
-                if "expectedNamingStamp" in data and ("downloadNaming" not in changes
-                        or not isinstance(stamp, str) or not re.fullmatch(r"[0-9a-f]{64}", stamp)):
-                    raise ValueError("命名预设版本无效，请重新打开设置")
+                changes, stamp = parse_preference_update(data)
                 with SEARCH_SESSION_LOCKS_GUARD:
                     generation = authorization_generation()
                     if type(data.get("authorizationGeneration")) is not int or data["authorizationGeneration"] != generation:
@@ -4010,11 +2809,11 @@ class Handler(SimpleHTTPRequestHandler):
     def _read_pixiv_response(self, query, action, read, *, priority=None, account_cache=False, cache_owned=False):
         """Own an authenticated read from registration through response publication."""
         try:
-            request_id = query.get("requestId", [""])[0].strip()
+            request_id = query.get("requestId", "").strip()
             if priority is None:
-                priority = 1 if query.get("background", [""])[0] == "1" else 0
+                priority = 1 if query.get("background", "") == "1" else 0
             with READ_SCOPES.request(request_id, require_account=True, priority=priority,
-                    cache_only=query.get("cached", [""])[0] == "1" if account_cache else None) as lease:
+                    cache_only=query.get("cached", "") == "1" if account_cache else None) as lease:
                 generation, cancel_event = lease.generation, lease.cancel_event
                 ensure_network_opener_current()
                 reply_args = {}
@@ -4047,18 +2846,18 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json({"error": f"{action}缓存读写失败，请检查本地资料目录"}, 500)
 
     def _get_discovery(self, request):
-        query = urllib.parse.parse_qs(request.query)
+        query = query_values(request.query)
         try:
-            offset = int(query.get("offset", ["0"])[0])
+            offset = int(query.get("offset", "0"))
         except ValueError:
             return self.send_json({"error": "发现分页无效"}, 400)
 
-        kind = query.get("kind", ["recommended"])[0]
+        kind = query.get("kind", "recommended")
         def read(generation, cancel_event, account, clear_revision):
             result=DISCOVERY.read(generation=generation,kind=kind,account=account,
-                scope=query.get("scope",["all"])[0],mode=query.get("mode",["safe"])[0],rank=query.get("rank",["day"])[0],
-                offset=offset,batch=query.get("batch",[""])[0],
-                refresh=query.get("refresh",[""])[0]=="1",cached=query.get("cached",[""])[0]=="1",
+                scope=query.get("scope", "all"),mode=query.get("mode", "safe"),rank=query.get("rank", "day"),
+                offset=offset,batch=query.get("batch", ""),
+                refresh=query.get("refresh", "")=="1",cached=query.get("cached", "")=="1",
                 check_cancel=lambda: raise_if_search_cancelled(cancel_event))
             if "items" in result:
                 with CLOUD.publication(generation, *account, revision=clear_revision):
@@ -4070,33 +2869,33 @@ class Handler(SimpleHTTPRequestHandler):
                                 dates[item["userId"]]=max(dates.get(item["userId"],""),stamp)
                         if dates:
                             ACCOUNTS.visits.observe(account[0], dates, initial=False)
-                    _authorize_artwork_images(result["items"], authorization_epoch=generation, account_bound=True)
+                    ARTWORKS.authorize_works(result["items"], authorization_epoch=generation, account_bound=True)
             return result
 
         return self._read_pixiv_response(query, "发现", read, cache_owned=True)
 
     def _get_popularity(self, request):
-        query=urllib.parse.parse_qs(request.query)
+        query=query_values(request.query)
         try:
-            include_ai = query.get("includeAi", ["true"])[0]
-            fuzzy = query.get("fuzzy", ["false"])[0]
+            include_ai = query.get("includeAi", "true")
+            fuzzy = query.get("fuzzy", "false")
             if include_ai not in {"true", "false"} or fuzzy not in {"true", "false"}:
                 raise ValueError("搜索筛选无效")
-            page = int(query.get("page", ["1"])[0])
+            page = int(query.get("page", "1"))
         except ValueError as error:
             return self.send_json({"error": str(error)}, 400)
         def read(generation, cancel_event, account, clear_revision):
-            result=POPULARITY.read(generation=generation,kind=query.get("kind",[""])[0],
-                uid=query.get("uid",[""])[0],batch=query.get("batch",[""])[0],mode=query.get("mode",["safe"])[0],
-                work_type=query.get("workType",["all"])[0],include_ai=include_ai=="true",
-                start=query.get("startDate",[""])[0],end=query.get("endDate",[""])[0],
-                index=query.get("index",[""])[0],page=page,
-                refresh=query.get("refresh",[""])[0]=="1",query=query.get("query",[""])[0],
+            result=POPULARITY.read(generation=generation,kind=query.get("kind", ""),
+                uid=query.get("uid", ""),batch=query.get("batch", ""),mode=query.get("mode", "safe"),
+                work_type=query.get("workType", "all"),include_ai=include_ai=="true",
+                start=query.get("startDate", ""),end=query.get("endDate", ""),
+                index=query.get("index", ""),page=page,
+                refresh=query.get("refresh", "")=="1",query=query.get("query", ""),
                 fuzzy=fuzzy=="true",cancel_event=cancel_event,account=account,
                 check_cancel=lambda: raise_if_search_cancelled(cancel_event))
             with CLOUD.publication(generation, *account, revision=clear_revision):
-                _authorize_artwork_images(result["items"], authorization_epoch=generation, account_bound=True)
-            return _author_page_for_display(result, generation) if query.get("kind", [""])[0] == "author" else result
+                ARTWORKS.authorize_works(result["items"], authorization_epoch=generation, account_bound=True)
+            return _author_page_for_display(result, generation) if query.get("kind", "") == "author" else result
 
         return self._read_pixiv_response(query, "排序元数据", read, priority=1, cache_owned=True)
 
@@ -4112,13 +2911,13 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json({"error": "授权状态暂时无法读取，请重试"}, 502)
         if kind not in {"profile", "following", "followers", "bookmarks", "tags", "works", "updates"}:
             return self.send_json({"error": "not found"}, 404)
-        query = urllib.parse.parse_qs(request.query)
+        query = query_values(request.query)
         try:
-            offset = int(query.get("offset", ["0"])[0])
-            scope = query.get("scope", ["public"])[0]
-            tag = query.get("tag", [""])[0]
-            mode = query.get("mode", ["safe"])[0]
-            page_revision = query.get("pageRevision", [None])[0]
+            offset = int(query.get("offset", "0"))
+            scope = query.get("scope", "public")
+            tag = query.get("tag", "")
+            mode = query.get("mode", "safe")
+            page_revision = query.get("pageRevision")
             if not 0 <= offset <= 100000 or scope not in {"public", "private"} or len(tag) > 100 or mode not in CONTENT_MODES:
                 raise ValueError("invalid_account_query")
             if page_revision is not None and not re.fullmatch(r"legacy|[a-f0-9]{32}", page_revision):
@@ -4126,30 +2925,18 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError:
             return self.send_json({"error": "账号列表参数无效"}, 400)
         def read(generation, _cancel_event):
-            owner, method = CLOUD.context(generation)
-            with CLOUD.publication(generation, owner, method) as clear_revision:
-                pass
-            result = ACCOUNTS.read(kind, scope=scope, offset=offset, tag=tag, generation=generation,
-                mode=mode, refresh=query.get("refresh", [""])[0] == "1",
-                check_updates=CLOUD_STATE.preferences(workspace_scope())["autoFollowing"], clear_revision=clear_revision,
-                page_revision=page_revision)
-            with CLOUD.publication(generation, owner, method, revision=clear_revision):
-                if kind=="updates" and result.get("authors"):
-                    states=CLOUD_STATE.many(owner, method, [], list(result["authors"]))["follow"]
-                    result["authors"]={author:value for author,value in result["authors"].items()
-                        if not states[author]["known"] or states[author]["active"] and states[author]["privacy"] in {None,scope}}
-                elif kind in {"following", "bookmarks"}:
-                    rows=result.get("items" if kind=="bookmarks" else "people",[])
-                    if rows:
-                        CLOUD_STATE.remember_active(owner, method, "bookmark" if kind=="bookmarks" else "follow",
-                            [row["id"] for row in rows], scope)
-            _authorize_profile_images([result], ("avatar", "background"), id_key="uid", id_prefix="account:",
+            account = CLOUD.context(generation)
+            check_updates = kind in {"following", "updates"} and CLOUD_STATE.preferences(workspace_scope())["autoFollowing"]
+            result = CLOUD.read_account(generation, account, kind, scope=scope, offset=offset, tag=tag, mode=mode,
+                                        refresh=query.get("refresh") == "1", page_revision=page_revision,
+                                        check_updates=check_updates)
+            ARTWORKS.authorize_profiles([result], ("avatar", "background"), id_key="uid", id_prefix="account:",
                                       restriction="account", authorization_epoch=generation)
-            _authorize_profile_images(result.get("people", []), ("avatar",), id_key="id", id_prefix="account-author:",
+            ARTWORKS.authorize_profiles(result.get("people", []), ("avatar",), id_key="id", id_prefix="account-author:",
                                       restriction="account", authorization_epoch=generation)
             if "items" in result:
-                _authorize_artwork_images(result["items"], authorization_epoch=generation, account_bound=True)
-            if kind == "profile" and method == "web":
+                ARTWORKS.authorize_works(result["items"], authorization_epoch=generation, account_bound=True)
+            if kind == "profile" and account[1] == "web":
                 result["workspaceScope"] = workspace_scope()
             return result
 
@@ -4183,7 +2970,7 @@ class Handler(SimpleHTTPRequestHandler):
                 elif authors is not None:
                     proofs = data.get("proofs", {})
                     if not isinstance(proofs, dict):
-                        return self.send_json({"error":"已读回执无效"},400)
+                        return self.send_json({"error":"无法确认新作的已读状态"},400)
                     verified = {author for author, stamp in authors.items()
                                 if isinstance(proofs.get(author), str) and proofs[author].isascii() and
                                 hmac.compare_digest(proofs[author], _view_date_proof(generation, author, stamp))}
@@ -4232,6 +3019,36 @@ class Handler(SimpleHTTPRequestHandler):
         ACCOUNT_AUTH.cancel(url)
         return self.send_json({"ok": True})
 
+    def _post_web_search(self, data):
+        enabled = data.get("enabled")
+        if type(enabled) is not bool:
+            return self.send_json({"error": "检索设置无效"}, 400)
+        try:
+            generation = self._cloud_generation(data)
+            revision = data.get("webSearchRevision", AUTH_METHOD.web_search_revision)
+            if type(revision) is not int:
+                return self.send_json({"error": "检索设置版本无效"}, 400)
+            if enabled:
+                if revision != AUTH_METHOD.web_search_revision:
+                    raise AuthorizationRevokedError("搜索方式已更改，请核对后重新保存。")
+                uid, _ = verified_search_session(generation, refresh=True)
+            with credential_publication():
+                assert_authorization_generation(generation)
+                if AUTH_METHOD.get() != "app":
+                    raise AccountError("method", "网页登录已直接使用网页检索")
+                if revision != AUTH_METHOD.web_search_revision:
+                    raise AuthorizationRevokedError("搜索方式已更改，请核对后重新保存。")
+                AUTH_METHOD.set("app", web_search_scope=web_search_scope(uid) if enabled else "")
+                revision = AUTH_METHOD.web_search_revision
+        except AuthorizationRevokedError as error:
+            return self.send_json({"error": str(error)}, 409)
+        except AccountError as error:
+            return self.send_json({"error": str(error), "errorKind": error.kind}, 502)
+        except PIXIV_OPERATION_ERRORS as error:
+            return self.send_json(pixiv_error_payload("保存搜索设置", error), 502)
+        return self.send_json({"webSearchEnabled": enabled, "webSearchRevision": revision,
+                               "authorizationGeneration": generation})
+
     def _post_auth_method(self, data):
         value = data.get("method")
         expected = data.get("authorizationGeneration")
@@ -4258,69 +3075,60 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_json(result)
 
     def _get_pixiv_search(self, request):
-        query = urllib.parse.parse_qs(request.query)
-        tag_query = query.get("tag", ["原创"])[0]
+        query = query_values(request.query)
         try:
-            request_id = query.get("requestId", [""])[0].strip()
-            snapshot_id = parse_search_snapshot_id(query.get("snapshotId", [""])[0])
+            snapshot_id = parse_search_snapshot_id(query.get("snapshotId", ""))
         except SearchInputError as exc:
             return self.send_json({"error": str(exc)}, 400)
-        if not request_id:
-            request_id = secrets.token_urlsafe(24)
-        if not snapshot_id:
-            snapshot_id = secrets.token_urlsafe(24)
-        search_scope = query.get("mode", ["safe"])[0]
-        session_authorized, session_epoch, read_generation = read_authorization_snapshot()
-        if search_scope in {"r18", "r18g", "all"} and not session_authorized:
+        request_id = query.get("requestId", "").strip() or secrets.token_urlsafe(24)
+        snapshot_id = snapshot_id or secrets.token_urlsafe(24)
+        search_scope = query.get("mode", "safe")
+        identity = read_authorization_snapshot()
+        if search_scope in {"r18", "r18g", "all"} and not identity[0]:
             return self.send_json({"error": "限制级搜索需要先完成Pixiv账户授权"}, 403)
-        work_type = query.get("workType", ["all"])[0]
-        include_ai = query.get("includeAi", ["false"])[0].lower() == "true"
-        fuzzy = query.get("fuzzy", ["false"])[0].lower() == "true"
         try:
-            page = max(1, int(query.get("page", ["1"])[0]))
+            page = max(1, int(query.get("page", "1")))
         except ValueError:
             page = 1
+        policy = SearchReadPolicy(warm=query.get("warm") == "1", prefetch=query.get("prefetch", "").lower() == "true")
         try:
-            with READ_SCOPES.request(request_id,
-                    capture_identity=lambda: (session_authorized, session_epoch, read_generation),
-                    priority=2 if query.get("prefetch", ["false"])[0].lower() == "true" or query.get("warm", [""])[0] == "1" else 0) as lease:
-                cancel_event = lease.cancel_event
-                kwargs = {
-                    "authorized": session_authorized,
-                    "fuzzy": fuzzy,
-                    "authorization_epoch": session_epoch,
-                }
-                kwargs["cancel_event"] = cancel_event
-                kwargs["snapshot_id"] = snapshot_id
-                if query.get("startDate", [""])[0] or query.get("endDate", [""])[0]:
-                    kwargs["start_date"] = query.get("startDate", [""])[0]
-                    kwargs["end_date"] = query.get("endDate", [""])[0]
-                warm = query.get("warm", [""])[0] == "1"
-                if warm:
-                    state = REQUEST_COORDINATOR.snapshot()
-                    with self.server._download_idle:
-                        downloading = bool(self.server._download_jobs)
-                    if state["cooldownSeconds"] or downloading:
-                        return self.send_json({"prefetchSkipped": True}, before_send=lease.check)
-                if query.get("prefetch", ["false"])[0].lower() == "true":
-                    state = REQUEST_COORDINATOR.snapshot()
-                    with self.server._download_idle:
-                        downloading = bool(self.server._download_jobs)
-                    if state["mode"] == "safe" or state["cooldownSeconds"] or downloading:
-                        return self.send_json({"prefetchSkipped": True}, before_send=lease.check)
-                    ahead = query.get("prefetchAhead", ["3"])[0]
+            with READ_SCOPES.request(request_id, capture_identity=lambda: identity, priority=policy.priority) as lease:
+                if policy.skip(REQUEST_COORDINATOR.snapshot, lambda: self.server.downloading()):
+                    return self.send_json({"prefetchSkipped": True}, before_send=lease.check)
+                options = {}
+                if query.get("searchSource"):
+                    options["search_source"] = query["searchSource"]
+                    if "webSearchRevision" in query:
+                        try:
+                            options["search_revision"] = int(query["webSearchRevision"])
+                        except ValueError:
+                            raise SearchInputError("检索设置版本无效") from None
+                if query.get("startDate") or query.get("endDate"):
+                    options.update(start_date=query.get("startDate", ""), end_date=query.get("endDate", ""))
+                if policy.prefetch:
+                    ahead = query.get("prefetchAhead", "3")
                     if ahead not in {"1", "3"}:
                         raise SearchInputError("预取页数无效")
-                    kwargs["prefetch"] = True
-                    kwargs["prefetch_ahead"] = int(ahead)
+                    options.update(prefetch=True, prefetch_ahead=int(ahead))
+                target = parse_search_query(query.get("tag", "原创"))
                 result = search_pixiv_results(
-                    tag_query, search_scope, page, work_type, include_ai, **kwargs,
+                    target, search_scope, page, query.get("workType", "all"),
+                    include_ai=query.get("includeAi", "").lower() == "true",
+                    authorized=lease.authorized, authorization_epoch=lease.authorization_epoch,
+                    cancel_event=lease.cancel_event, fuzzy=query.get("fuzzy", "").lower() == "true",
+                    snapshot_id=snapshot_id, **options,
                 )
-                if isinstance(result, _ArtworkSearchResult) and result.detail is not None:
+                if isinstance(result, ArtworkSearchResult) and result.detail is not None:
                     return self.send_json(result, publication=lambda: result.detail.deliver(lease.check))
-                if session_authorized and parse_search_query(tag_query).kind in {"uid", "author"}:
-                    result = _author_page_for_display(result, read_generation)
-                return self.send_json(result, before_send=lease.check)
+                if lease.authorized and target.kind in {"uid", "author"}:
+                    result = _author_page_for_display(result, lease.generation)
+
+                def check_result():
+                    lease.check()
+                    if "webSearchRevision" in result:
+                        check_search_revision(result["webSearchRevision"])
+
+                return self.send_json(result, before_send=check_result)
         except SearchCancelledError:
             return self.send_json({"error": "搜索已取消", "cancelled": True}, 409)
         except SearchInputError as exc:
@@ -4338,14 +3146,14 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json({"error": str(exc)}, 429)
 
     def _get_pixiv_detail(self, request, artwork_id: str):
-        query = urllib.parse.parse_qs(request.query)
-        request_id = query.get("requestId", [""])[0].strip() or secrets.token_urlsafe(24)
+        query = query_values(request.query)
+        request_id = query.get("requestId", "").strip() or secrets.token_urlsafe(24)
         try:
             with READ_SCOPES.request(request_id) as lease:
                 detail = read_pixiv_display_detail(
                     artwork_id, allow_r18=lease.authorized, authorization_epoch=lease.authorization_epoch,
                     require_thumb=True, cancel_event=lease.cancel_event,
-                    refresh=query.get("refresh", [""])[0] == "1",
+                    refresh=query.get("refresh", "") == "1",
                 )
 
                 return self.send_json(detail.item, publication=lambda: detail.deliver(lease.check))
@@ -4364,14 +3172,14 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _get_pixiv_ugoira(self, request, artwork_id: str):
         """Serve ugoira hover previews: frame manifest JSON or the frame zip."""
-        query = urllib.parse.parse_qs(request.query)
-        mode = query.get("mode", ["meta"])[0]
+        query = query_values(request.query)
+        mode = query.get("mode", "meta")
         if mode not in {"meta", "zip"}:
             return self.send_json({"error": "mode 无效"}, 400)
-        wanted = query.get("version", [""])[0]
+        wanted = query.get("version", "")
         if wanted and not re.fullmatch(r"[a-f0-9]{64}", wanted):
             return self.send_json({"error": "动图来源版本无效"}, 400)
-        request_id = query.get("requestId", [""])[0].strip()
+        request_id = query.get("requestId", "").strip()
         try:
             with READ_SCOPES.request(request_id) as lease, self._watch_media_client(lease.cancel_event) as cancel_event:
                 detail = read_pixiv_download_detail(
@@ -4429,32 +3237,15 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(pixiv_error_payload("动图预览", exc), 502)
 
     def _get_pixiv_image(self, request):
-        query = urllib.parse.parse_qs(request.query)
-        token = query.get("token", [""])[0]
-        with PIXIV_STATE_LOCK:
-            approved = IMAGE_TOKENS.get(token)
-            if not approved or approved[0] < time.monotonic():
-                IMAGE_TOKENS.pop(token, None)
-                approved = None
-            else:
-                approved = tuple(approved)
-        # Session validation can revoke caches and therefore takes the
-        # authorization-generation lock before PIXIV_STATE_LOCK. Never call it
-        # while holding PIXIV_STATE_LOCK or restricted detail commit can deadlock.
-        if approved is not None:
-            try:
-                assert_image_token_authorization(approved)
-            except AuthorizationRevokedError:
-                with PIXIV_STATE_LOCK:
-                    if IMAGE_TOKENS.get(token) == approved:
-                        IMAGE_TOKENS.pop(token, None)
-                approved = None
+        query = query_values(request.query)
+        token = query.get("token", "")
+        approved = ARTWORKS.lookup(token)
         if approved is None:
             return self.send_json({"error": "图片授权已失效"}, 403)
         try:
-            warm = query.get("warm", [""])[0]
+            warm = query.get("warm", "")
             priority = 1 if warm == "account" else 2 if warm == "1" else 0
-            request_id = query.get("requestId", [""])[0].strip()
+            request_id = query.get("requestId", "").strip()
             with tracked_search_request(request_id) as registered, self._watch_media_client(registered) as cancel_event:
                 with read_priority(priority, cancel_event):
                     raw, content_type = pixiv_request(str(approved[2]), image_only=True, cancel_event=cancel_event)
@@ -4462,18 +3253,16 @@ class Handler(SimpleHTTPRequestHandler):
                     raise PixivPolicyError("Pixiv 返回的不是图片")
                 with SEARCH_SESSION_LOCKS_GUARD:
                     web_session = AUTH_METHOD.get() == "web" and bool(web_session_cookie_header())
-                cache_control = "no-store" if web_session else image_token_cache_control(approved)
+                cache_control = "no-store" if web_session else ARTWORKS.cache_control(approved)
 
                 @contextmanager
                 def publish():
                     with SEARCH_SESSION_LOCKS_GUARD:
                         if _observe_web_policy():
                             raise AccountError("settings_pending", "浏览设置正在核对，请稍后刷新。")
-                        assert_image_token_authorization(approved)
+                        ARTWORKS.check_token(approved)
                         raise_if_search_cancelled(cancel_event)
-                        with PIXIV_STATE_LOCK:
-                            if IMAGE_TOKENS.get(token) != approved or approved[0] < time.monotonic():
-                                raise AuthorizationRevokedError("图片授权已失效")
+                        with ARTWORKS.publication(token, approved):
                             yield
 
                 return self.send_bytes(raw, content_type, cache_control, publication=publish)
@@ -4496,9 +3285,9 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            path = urllib.parse.urlsplit(self.path).path
+            self.post_target = urllib.parse.urlsplit(self.path)
             # Relationship confirmation follows account identity; scans also publish browsing rows.
-            if path == "/api/cloud/sync":
+            if self.post_target.path == "/api/cloud/sync":
                 with browsing_request():
                     return self._dispatch_post()
             return self._dispatch_post()
@@ -4508,61 +3297,20 @@ class Handler(SimpleHTTPRequestHandler):
     def _dispatch_post(self):
         if BACKEND_STOP.is_set():
             return self.send_json({"error": "应用正在退出，请重新打开"}, 503)
-        path = urllib.parse.urlsplit(self.path).path
+        path = self.post_target.path
         if path.startswith("/api/source-search/"):
-            if path == "/api/source-search/query":
-                authorization_error = None if trusted_local_request(self) and valid_request_token(self) else (403, "请求授权无效")
-            elif path == "/api/source-search/browser":
-                authorization_error = None if trusted_local_request(self) else (403, "只允许本机调用")
-            else:
-                authorization_error = validate_mutating_request(self)
-            if authorization_error:
-                return self.send_json({"error": authorization_error[1]}, authorization_error[0])
-            try:
-                if path == "/api/source-search/query":
-                    raw = self.read_body(MAX_UPLOAD)
-                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
-                    return self.send_json(SOURCE_SEARCH.start(raw, query.get("mode", [""])[0],
-                        f"http://127.0.0.1:{self.server.server_port}", request_id=query.get("requestId", [None])[0]))
-                data = self.read_json_object(1024 * 1024 if path.endswith("/browser") else 4096)
-                if path == "/api/source-search/login":
-                    return self.send_json(SOURCE_SEARCH.open_login(f"http://127.0.0.1:{self.server.server_port}"))
-                if path == "/api/source-search/continue":
-                    identity = data.get("id")
-                    if not isinstance(identity, str):
-                        raise SourceSearchError("查询标识无效")
-                    return self.send_json(SOURCE_SEARCH.continue_api(identity, f"http://127.0.0.1:{self.server.server_port}"))
-                if path == "/api/source-search/browser":
-                    identity = data.get("id")
-                    if not isinstance(identity, str):
-                        raise SourceSearchError("查询标识无效")
-                    return self.send_json(SOURCE_SEARCH.browser(identity, self.headers.get("X-MOKU-Source-Capability", ""), data))
-                if path == "/api/source-search/settings":
-                    return self.send_json(SOURCE_SEARCH.configure(data))
-                if path == "/api/source-search/cancel":
-                    identity, request_id = data.get("id"), data.get("requestId")
-                    if (identity is None) == (request_id is None) or (identity is not None and not isinstance(identity, str)):
-                        raise SourceSearchError("查询标识无效")
-                    return self.send_json(SOURCE_SEARCH.cancel(identity, request_id=request_id))
-                return self.send_json({"error": "not found"}, 404)
-            except (SourceSearchError, RequestInputError) as exc:
-                return self.send_json({"error": str(exc)}, exc.status)
-            except OSError:
-                return self.send_json({"error": "搜图本机操作失败，请检查资料目录及凭据权限"}, 500)
-        desktop_auth_path = path in DESKTOP_AUTH_PATHS
-        authorization_error = (
-            validate_desktop_auth_request(self)
-            if desktop_auth_path
-            else validate_mutating_request(self)
-        )
+            return self._post_source_search(path)
+        validate = validate_desktop_auth_request if path in DESKTOP_AUTH_PATHS else validate_mutating_request
+        authorization_error = validate(self)
         if authorization_error:
             return self.send_json({"error": authorization_error[1]}, authorization_error[0])
         route = POST_ROUTES.get(path)
-        route = (route[0], getattr(self, route[1])) if route is not None else None
         if route is None:
             return self.send_json({"error": "not found"}, 404)
+        limit, handler = route
+        action = getattr(self, handler)
         try:
-            data = self.read_json_object(route[0])
+            data = self.read_json_object(limit)
         except RequestInputError as exc:
             return self.send_json({"error": str(exc)}, exc.status)
         if path.startswith("/api/workspace/"):
@@ -4570,11 +3318,49 @@ class Handler(SimpleHTTPRequestHandler):
                 with SEARCH_SESSION_LOCKS_GUARD:
                     _observe_shared_authorization()
                     if data.get("scope") != workspace_scope():
-                        return self.send_json({"error": "Pixiv 账户状态已变更，请重开窗口或刷新任务"}, 409)
-                    return route[1](data)
+                        return self.send_json({"error": "Pixiv 账号状态已更改，请重开窗口或刷新任务"}, 409)
+                    return action(data)
             except sqlite3.Error:
                 return self.send_json({"error": "本机记录暂时无法读取，请重试"}, 503)
-        return route[1](data)
+        return action(data)
+
+    def _post_source_search(self, path):
+        if path == "/api/source-search/query":
+            authorization_error = None if trusted_local_request(self) and valid_request_token(self) else (403, "请求授权无效")
+        elif path == "/api/source-search/browser":
+            authorization_error = None if trusted_local_request(self) else (403, "只允许本机调用")
+        else:
+            authorization_error = validate_mutating_request(self)
+        if authorization_error:
+            return self.send_json({"error": authorization_error[1]}, authorization_error[0])
+        try:
+            if path == "/api/source-search/query":
+                raw = self.read_body(MAX_UPLOAD)
+                query = query_values(self.post_target.query, keep_blank_values=True)
+                return self.send_json(SOURCE_SEARCH.start(raw, query.get("mode", ""),
+                    f"http://127.0.0.1:{self.server.server_port}", request_id=query.get("requestId")))
+            data = self.read_json_object(1024 * 1024 if path.endswith("/browser") else 4096)
+            if path == "/api/source-search/login":
+                return self.send_json(SOURCE_SEARCH.open_login(f"http://127.0.0.1:{self.server.server_port}"))
+            if path in {"/api/source-search/continue", "/api/source-search/browser"}:
+                identity = data.get("id")
+                if not isinstance(identity, str):
+                    raise SourceSearchError("查询标识无效")
+                if path == "/api/source-search/continue":
+                    return self.send_json(SOURCE_SEARCH.continue_api(identity, f"http://127.0.0.1:{self.server.server_port}"))
+                return self.send_json(SOURCE_SEARCH.browser(identity, self.headers.get("X-MOKU-Source-Capability", ""), data))
+            if path == "/api/source-search/settings":
+                return self.send_json(SOURCE_SEARCH.configure(data))
+            if path == "/api/source-search/cancel":
+                identity, request_id = data.get("id"), data.get("requestId")
+                if (identity is None) == (request_id is None) or (identity is not None and not isinstance(identity, str)):
+                    raise SourceSearchError("查询标识无效")
+                return self.send_json(SOURCE_SEARCH.cancel(identity, request_id=request_id))
+            return self.send_json({"error": "not found"}, 404)
+        except (SourceSearchError, RequestInputError) as exc:
+            return self.send_json({"error": str(exc)}, exc.status)
+        except OSError:
+            return self.send_json({"error": "无法处理搜图请求，请检查数据文件夹和 Windows 凭据管理器的访问权限。"}, 500)
 
     def _post_updates(self, data: dict):
         try:
@@ -4680,7 +3466,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if isinstance(PIXIV_OPENER, BrowserTransport):
                             PIXIV_OPENER.configuration = replace(PIXIV_OPENER.configuration, language=context.accept_language)
                     try:
-                        save_login_context(history_path().with_name("login-context.json"), context)
+                        save_login_context(LIBRARY / "login-context.json", context)
                     except OSError:
                         HTTP_LOG.warning("Login succeeded; browser metadata persistence failed")
                     HTTP_LOG.info("Desktop login browser=%s backend=%s language=%s", context.browser_version, getattr(PIXIV_OPENER, "profile", "compatibility"), context.accept_language)
@@ -4763,15 +3549,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _post_save_task(self, data: dict):
         try:
-            update_only = data.get("updateOnly", False)
-            if type(update_only) is not bool:
-                raise ValueError("invalid task update mode")
-            if "checkpoint" in data:
-                task=WORKSPACE_STORE.advance_task(data["checkpoint"],data["scope"])
-                return self.send_json({"ok":True,"task":task})
-            task = WORKSPACE_STORE.save_task(data.get("task"), data["scope"],
-                                             require_existing=update_only,
-                                             **({"expected": data["expectedTask"]} if "expectedTask" in data else {}))
+            task = WORKSPACE_STORE.apply_task_update(data)
             return self.send_json({"ok": True, "task": task})
         except TaskCapacityError as exc:
             return self.send_json({"error": str(exc), "taskCapacity": True,
@@ -4790,13 +3568,13 @@ class Handler(SimpleHTTPRequestHandler):
             task = WORKSPACE_STORE.get_task(data.get("id"), scope)
             if task is None:
                 if scope != workspace_scope():
-                    raise TaskConflictError("账号工作区已更新，请重新读取")
+                    raise TaskConflictError("账号数据已更新，请刷新。")
                 return self.send_json({"removed": True})
             if task.get("chunkPolicy"):
                 return self.send_json({"task": task})
             authorized, epoch = validated_authorization()
             if generation != AUTHORIZATION_GENERATION:
-                return self.send_json({"error": "Pixiv 账户状态已变更，请重新读取任务"}, 409)
+                return self.send_json({"error": "Pixiv 账号状态已更改，请重新读取任务"}, 409)
             payload, status = DOWNLOAD_REQUESTS.migrate_task(
                 task, scope=str(epoch) if authorized else "public", durable_scope=scope, output_root=DOWNLOADS,
             )
@@ -4815,8 +3593,6 @@ class Handler(SimpleHTTPRequestHandler):
     def _post_recent_search(self, data: dict):
         try:
             action = data.get("action", "remember")
-            if action not in ("remember", "remove", "clear"):
-                raise ValueError("invalid recent action")
             recent = WORKSPACE_STORE.change_recent(data["scope"], action, search=data.get("search"),
                                                    identities=data.get("ids"), writer=data.get("writer"), sequence=data.get("sequence"))
             return self.send_json({"ok": True, "recent": recent})
@@ -4888,7 +3664,7 @@ class Handler(SimpleHTTPRequestHandler):
         return self._post_download(data, batch=False)
 
     def _post_download(self, data: dict, *, batch: bool):
-        path = urllib.parse.urlsplit(self.path).path
+        path = self.post_target.path
         probe = self.headers.get("X-MOKU-Download-Probe") == "1"
         try:
             job = nullcontext() if probe else self.server.download_job()

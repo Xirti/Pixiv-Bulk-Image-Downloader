@@ -46,7 +46,7 @@ globalThis.createDesktopExit = function ({
   function confirm(owner, failures) {
     const dialog = document.querySelector("#desktopCloseDialog");
     owner.dialog = dialog;
-    document.querySelector("#desktopCloseTitle").textContent = failures.size ? "有改动尚未确认保存" : "保存设置改动？";
+    document.querySelector("#desktopCloseTitle").textContent = failures.size ? "有改动尚未确认保存" : "要保存对设置的更改吗？";
     document.querySelector("#desktopCloseDescription").textContent = failures.size
       ? `${[...failures.values()].join("")}直接退出可能丢失这些改动。`
       : "直接退出会放弃本次修改。";
@@ -109,7 +109,7 @@ globalThis.createDesktopExit = function ({
   function unavailable(requestId = null) {
     if (current && current.requestId !== requestId) return;
     cancel();
-    report("无法确认本机记录已保存，请检查后重试关窗");
+    report("无法确认本机记录是否已保存。请检查后再关闭窗口。");
   }
 
   return {prepare, cancel, close, unavailable};

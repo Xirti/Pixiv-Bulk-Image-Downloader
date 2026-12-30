@@ -5,22 +5,34 @@ globalThis.createRequestClient = function ({onReady, onError, currentPolicyRead,
   let token = null;
   let handshake = null;
 
+  async function fetchLocal(url, options) {
+    try {
+      return await fetch(url, options);
+    } catch (error) {
+      if (options.signal.aborted || error.name !== "TypeError") throw error;
+      throw new Error("无法连接到 MOKU 本机服务，请重新启动 MOKU。", {cause:error});
+    }
+  }
+
   async function authorize() {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      const response = await fetch("/api/health", {
+      const response = await fetchLocal("/api/health", {
         cache: "no-store",
         headers: {"Sec-Fetch-Site": "same-origin"},
         signal: controller.signal,
       });
       if (!response.ok) throw new Error("本机服务未准备好");
-      const data = await response.json();
+      const data = await response.json().catch(() => {
+        controller.signal.throwIfAborted();
+        throw new Error("无法读取本机服务的版本信息，请重启 MOKU。");
+      });
       controller.signal.throwIfAborted();
-      if (data.protocolVersion !== 5 || data.applicationId !== "MOKU.PixivTagGallery") {
-        throw new Error("MOKU 后端版本过旧，请关闭当前窗口并重新启动 MOKU");
+      if (data?.protocolVersion !== 5 || data.applicationId !== "MOKU.PixivTagGallery") {
+        throw new Error("MOKU 窗口与本机服务版本不一致，请关闭所有窗口后重启 MOKU。");
       }
-      if (!data.requestToken) throw new Error("本机请求授权未初始化");
+      if (!data.requestToken) throw new Error("本机请求授权未初始化，请重启 MOKU");
       onReady?.({version: data.version, animationFormats: data.animationFormats});
       token = data.requestToken;
     } catch (error) {
@@ -103,7 +115,7 @@ globalThis.createRequestClient = function ({onReady, onError, currentPolicyRead,
       }
       signal.throwIfAborted();
       headers.set("X-MOKU-Request-Token", token);
-      const response = await fetch(url, {...options, headers, signal});
+      const response = await fetchLocal(url, {...options, headers, signal});
       signal.throwIfAborted();
       const observedSequence = response.ok ? undefined : currentPolicyRead?.();
       let data;

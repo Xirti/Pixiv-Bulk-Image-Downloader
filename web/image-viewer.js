@@ -48,10 +48,10 @@ globalThis.createImageViewer=function({dialog,cache,showDialog,report,loadItem,s
     sizeDraft=null;
     if(!current?.manualSize){size=preferredSize;paintSize();}
   }
-  function clearPreviews(context,keep=null){
+  function clearPreviews(context){
     for(const entry of context.previews.values()){
       entry.controller.abort();
-      if(entry.image!==keep)entry.image.removeAttribute("src");
+      if(entry.image!==image)entry.image.src="";
     }
     context.previews.clear();
   }
@@ -71,13 +71,13 @@ globalThis.createImageViewer=function({dialog,cache,showDialog,report,loadItem,s
     entry={image:node,controller,failed:false,promise:null};context.previews.set(page,entry);
     node.src=source;
     entry.promise=waitForMediaDecode(()=>node.decode(),controller.signal).then(()=>node,error=>{
-      entry.failed=true;node.removeAttribute("src");throw error;
+      entry.failed=true;node.src="";throw error;
     });
     // Keep the visible page and target. Idle preview nodes have a small local budget.
     for(const [index,old] of context.previews){
       if(context.previews.size<=6)break;
       if(index!==context.page && old.image!==image){
-        context.previews.delete(index);old.controller.abort();old.image.removeAttribute("src");
+        context.previews.delete(index);old.controller.abort();old.image.src="";
       }
     }
     return entry.promise;
@@ -110,7 +110,7 @@ globalThis.createImageViewer=function({dialog,cache,showDialog,report,loadItem,s
     try{item=await request;}
     finally{if(context.detailRead===request)context.detailRead=null;}
     if(context!==current || version!==context.detailVersion)return null;
-    if(refresh){clearPreviews(context,image);context.initialPreview=null;}
+    if(refresh){clearPreviews(context);context.initialPreview=null;}
     return adoptItem(context,item)?item:null;
   }
   function commit(node,page){
@@ -178,7 +178,7 @@ globalThis.createImageViewer=function({dialog,cache,showDialog,report,loadItem,s
       status.textContent=retry.hidden?"原图加载失败，可重试":"原图加载失败，可重试预览或原图";
       report(error.message || "原图加载失败");
     }finally{
-      if(node && node!==image)node.removeAttribute("src");
+      if(node && node!==image)node.src="";
       if(context.originalController===controller)context.originalController=null;
       if(context===current && version===revision){
         busy=false;original.disabled=originalView;dialog.setAttribute("aria-busy","false");

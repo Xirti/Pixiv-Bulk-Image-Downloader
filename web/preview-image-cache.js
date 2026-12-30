@@ -47,7 +47,10 @@ globalThis.createPreviewImageCache = function ({retainUnused=false,maxImages=Inf
   function forget(image){
     finishWarm(image,true);
     stopDecode(image);
-    budget?.forget(image);image.removeAttribute("src");image.remove();
+    // In Edge, removing src on a never-mounted image can retain it via a viewport listener.
+    budget?.forget(image);
+    image.remove();
+    image.src="";
   }
   function track(images,identity,image){
     budget?.track(image,()=>{

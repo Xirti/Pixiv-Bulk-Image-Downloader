@@ -191,17 +191,17 @@ body #backTop,.desktop-window body.viewer-open #backTop{top:calc(var(--chrome-he
 .request-mode-slider:has([aria-valuetext="安全"]) .request-mode-stops span:nth-child(1),.request-mode-slider:has([aria-valuetext="普通"]) .request-mode-stops span:nth-child(2),.request-mode-slider:has([aria-valuetext="激进"]) .request-mode-stops span:nth-child(3){color:var(--ink)}
 .request-mode-slider #requestMode:disabled{cursor:default}
 .request-mode-slider:has(#requestMode:focus-visible){outline:2px solid var(--focus);outline-offset:3px}
-.account-settings .settings-note{font-size:11px;line-height:1.7}
+.account-settings .settings-note{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
 .account-settings .settings-footer{gap:12px}
 .account-settings [data-settings-jump]{position:fixed;z-index:100;left:calc(50% + var(--rail-width)/2);bottom:22px;transform:translateX(-50%);display:flex;align-items:center;justify-content:center;min-height:42px;padding:10px 24px;border:1px solid var(--frost-edge);border-radius:12px;background:var(--frost-fill);backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px var(--frost-highlight),0 8px 28px var(--shadow);color:var(--ink);font-size:13px;font-weight:500;white-space:nowrap}
 .account-settings [data-settings-jump][hidden]{display:none}
 .account-settings [data-settings-jump]:hover{background:color-mix(in srgb,var(--frost-fill) 88%,var(--ink) 12%)}
 .account-settings .path-picker{margin-top:8px}
-.account-settings input[type=checkbox]:is([data-setting],[data-update-automatic],[data-pixiv-setting]){appearance:none;-webkit-appearance:none;position:relative;flex:none;width:36px;height:22px;min-height:22px;margin:0;border:1px solid var(--line);border-radius:999px;background:var(--surface-2);cursor:pointer;transition:background-color 180ms ease}
-.account-settings input[type=checkbox]:is([data-setting],[data-update-automatic],[data-pixiv-setting])::before{content:"";display:block;position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0003;transition:transform 260ms cubic-bezier(.22,1.2,.36,1)}
-.account-settings input[type=checkbox]:is([data-setting],[data-update-automatic],[data-pixiv-setting]):checked{background:var(--action-fill)}
-.account-settings input[type=checkbox]:is([data-setting],[data-update-automatic],[data-pixiv-setting]):checked::before{transform:translateX(14px);background:var(--on-accent)}
-.account-settings input[type=checkbox]:is([data-setting],[data-update-automatic],[data-pixiv-setting]):disabled{opacity:.45;cursor:default}
+.account-settings .settings-item>input[type=checkbox]{appearance:none;-webkit-appearance:none;position:relative;flex:none;width:36px;height:22px;min-height:22px;margin:0;border:1px solid var(--line);border-radius:999px;background:var(--surface-2);cursor:pointer;transition:background-color 180ms ease}
+.account-settings .settings-item>input[type=checkbox]::before{content:"";display:block;position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0003;transition:transform 260ms cubic-bezier(.22,1.2,.36,1)}
+.account-settings .settings-item>input[type=checkbox]:checked{background:var(--action-fill)}
+.account-settings .settings-item>input[type=checkbox]:checked::before{transform:translateX(14px);background:var(--on-accent)}
+.account-settings .settings-item>input[type=checkbox]:disabled{opacity:.45;cursor:default}
 
 /* Download geometry is intentionally retained: readable left column, compact picker. */
 #downloadPage .detail-info h2,#basketDetailTitle{font-size:25px;font-weight:600;letter-spacing:-.025em}
@@ -267,11 +267,11 @@ body #backTop,.desktop-window body.viewer-open #backTop{top:calc(var(--chrome-he
 @media(forced-colors:active){
   .request-mode-slider #requestMode{opacity:1}
   .request-mode-slider::before,.request-mode-stops{visibility:hidden}
-  .account-settings input[type=checkbox]:is([data-setting],[data-update-automatic],[data-pixiv-setting]){appearance:auto;-webkit-appearance:auto}
-  .account-settings input[type=checkbox]:is([data-setting],[data-update-automatic],[data-pixiv-setting])::before{display:none}
+  .account-settings .settings-item>input[type=checkbox]{appearance:auto;-webkit-appearance:auto}
+  .account-settings .settings-item>input[type=checkbox]::before{display:none}
   .head-actions .theme-toggle{border-color:ButtonText}
 }
-@media(prefers-reduced-motion:reduce){.theme-orb,.theme-orb>span,.account-settings input[type=checkbox]:is([data-setting],[data-update-automatic],[data-pixiv-setting])::before,.request-mode-slider::before,.account-tabs::before,.account-privacy::before{transition:none}}
+@media(prefers-reduced-motion:reduce){.theme-orb,.theme-orb>span,.account-settings .settings-item>input[type=checkbox]::before,.request-mode-slider::before,.account-tabs::before,.account-privacy::before{transition:none}}
 
 .popularity-control{display:inline-flex;align-items:flex-start;gap:0;white-space:nowrap}
 .popularity-choice{display:flex;flex-direction:column;align-items:center;gap:5px}
@@ -333,6 +333,9 @@ body #backTop,.desktop-window body.viewer-open #backTop{top:calc(var(--chrome-he
 .settings-copy b{display:block;font-size:13px;font-weight:550;color:var(--ink)}
 .settings-copy small,.settings-copy p{display:block;color:var(--muted);font-size:12px;font-weight:400;line-height:1.5;margin:4px 0 0}
 .settings-copy p:empty{display:none}
+.settings-copy .setting-error{color:color-mix(in srgb,var(--danger) 85%,var(--ink));overflow-wrap:anywhere}
+.settings-item>input[type=checkbox]:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
+.account-settings [data-settings-save]{flex:none}
 .settings-copy button{margin-top:8px}
 .settings-item>button,.settings-item>.request-mode-slider{flex:none}
 .account-settings .settings-item>:is(select,input[type=text],input[type=password]){flex:none;width:200px;max-width:45%;min-height:34px;height:34px;margin:0;font-size:12px;padding:5px 10px;border:1px solid var(--frost-edge);border-radius:8px;background:var(--frost-field);color:var(--ink)}

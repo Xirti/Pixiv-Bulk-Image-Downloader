@@ -1,120 +1,154 @@
 <p align="center">
-  <img src="assets/moku-icon.png" width="312" height="312" alt="MOKU">
+  <img src="assets/moku-icon.png" width="280" alt="MOKU">
 </p>
 
 <h1 align="center">MOKU</h1>
-
-<p align="center">Windows 上的 Pixiv 浏览、云收藏与下载管理工具</p>
+<p align="center"><strong>Windows 上的 Pixiv 浏览、收藏与下载工具</strong></p>
+<p align="center">逛榜单，追画师，把喜欢的那几张挑出来一起下载。</p>
 
 <p align="center">
-  <a href="https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/releases/latest"><img src="https://img.shields.io/github/v/release/Xirti/Pixiv-Bulk-Image-Downloader" alt="最新版本"></a>
-  <a href="https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/releases"><img src="https://img.shields.io/github/downloads/Xirti/Pixiv-Bulk-Image-Downloader/total" alt="下载量"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Xirti/Pixiv-Bulk-Image-Downloader" alt="MIT 许可"></a>
-  <a href="https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/releases/latest"><img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4" alt="Windows 10 / 11"></a>
+  <a href="https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/releases/latest"><img src="https://img.shields.io/github/v/release/Xirti/Pixiv-Bulk-Image-Downloader?label=Release" alt="最新版本"></a>
+  <a href="https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/releases"><img src="https://img.shields.io/github/downloads/Xirti/Pixiv-Bulk-Image-Downloader/total?label=Downloads" alt="累计下载量"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--only-2463ae" alt="GPL-3.0-only"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4" alt="Windows 10 / 11 x64">
 </p>
 
 <p align="center">
-  <a href="https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/releases/latest">下载最新版</a> ·
-  <a href="#开始使用">开始使用</a> ·
-  <a href="RELEASE_NOTES.md">更新日志</a> ·
-  <a href="#常见问题">常见问题</a> ·
+  <strong><a href="https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/releases/latest">📥 下载最新版</a></strong> ·
+  <a href="docs/RELEASE_NOTES.md">更新日志</a> ·
+  <a href="#faq">常见问题</a> ·
   <a href="https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/issues">反馈问题</a>
 </p>
 
-从标签、画师或一张图片出发，浏览推荐与榜单，整理云端收藏，把喜欢的作品保存到电脑。
+> [!TIP]
+> **v3.0.0 可以单独用网页版搜动图了。** 平时用 App 授权，偶尔想按类型找动图、漫画或插画？在「设置 → 账号与通知 → 作品搜索」里打开开关，点「保存设置」。[第一次使用，先看这里](#web-search)。
+
+## 📦 安装与更新
+
+在 [Releases](https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/releases/latest) 展开 **Assets**，下面两个文件选一个就够了。
+
+| 下载哪个 | 怎么用 |
+| --- | --- |
+| **安装版**　`MOKU-Setup-v3.0.0-windows-x64.exe` | 第一次用推荐选这个。按提示安装，从开始菜单打开 MOKU。 |
+| **便携版**　`MOKU-v3.0.0-windows-x64.zip` | 完整解压，打开 `MOKU` 文件夹，双击 `MOKU.exe`。移动时请带上整个文件夹。 |
+
+- 需要 Windows 10 或 11 的 64 位系统、[Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/) 和能访问 Pixiv 的网络。两个版本都已包含 Python。
+- 已经在用 MOKU？打开「我的账号 → 设置 → 关于与更新」，点「检查更新」。安装版和便携版共用当前 Windows 用户的配置与下载历史。
+- `MOKU-update` 开头的文件供程序检查更新时使用。GitHub 自动生成的 `Source code` 是源码。
+
+## ⚠️ 使用声明
+
+**MOKU 免费提供。我们希望它一直能被免费分享。** 如果你觉得好用，把这个仓库的链接发给朋友就好。我们不希望有人拿它收费分发、捆绑销售或做付费代下。
+
+从 v3.0.0 起，MOKU 采用 [GNU GPL 第 3 版（GPL-3.0-only）](LICENSE)。你可以使用、研究、修改和分享它。分发程序时，请按 GPL 提供对应源码并保留版权与许可声明。分发修改版还须标明改动及日期，并沿用 GPL。
+
+GPL 允许商用和收费分发。上面的话是作者的心愿，不附加任何许可限制。已按 MIT 发布的旧版仍适用原许可。
+
+**画师的作品另有授权。** 下载作品不代表获得转载、售卖或商用的许可。请尊重画师的意愿。
+
+MOKU 由 Xirti / Aperia 独立开发，与 pixiv、SauceNAO 均无官方隶属关系。使用时请遵守平台规则，妥善保管账号信息。[完整声明](docs/USAGE.md) · [隐私说明](docs/PRIVACY.md)
+
+## 🚀 第一次用
+
+1. 打开「我的账号 → 资料」，选择「App 授权（推荐）」或「网页登录（兼容）」，跟着提示完成登录。
+2. 回到首页，输入 `初音ミク`，作品类型选「动图」，点「开始寻找」。想随便逛逛，也可以去「发现」看看今天的榜单。
+3. 单击作品预览，双击看详情。一组图有十张，只想留第 2 张和第 7 张？在详情里勾选这两张就行。
+4. 继续逛其他页面。挑好后打开「采集篮」，确认保存位置、画质和格式，再一起下载。
 
 <p align="center">
-  <img src="assets/readme/home-light.png" width="1200" alt="MOKU 首页，提供标签、画师、作品 ID 搜索及以图找图入口">
+  <img src="assets/readme/home-light.png" width="1180" alt="在 MOKU 首页按标签搜索初音未来的动图">
 </p>
 
-## 功能
+### 收藏和采集篮有什么区别？
 
-| 功能 | 说明 |
+点 **❤**，作品会收藏到你的 Pixiv 账号，可以选公开或私密，也可以编辑收藏标签。点画师名旁的 **＋**，就能在关注新作里看到对方的新作品。
+
+勾选左上角的方框，图片会放进本机的**采集篮**。批量下载完成后，默认移除这次已下载的图片，后来选的会留下。想保留全部勾选，可以到「设置 → 下载」关闭自动清空。
+
+## 🔍 找作品
+
+| 手头有什么 | 在首页怎么搜 |
 | --- | --- |
-| **搜索与画师** | 多标签、作者名、UID 和作品 ID 搜索，支持作品类型、AI、日期与内容范围筛选。同名作者提供候选，作者主页汇集资料和作品。 |
-| **发现作品** | 推荐、综合日榜／周榜／月榜、新人榜、原创榜与关注新作。页面记住排序偏好，支持手动开始、中断和重新加载。 |
-| **浏览与预览** | 原比例自适应和规整网格两种布局，单击展开或弹窗预览，双击查看详情。多图逐页切换，动图悬停播放，原图按需加载。 |
-| **云端收藏与关注** | App 授权和网页登录可选，支持公开／私密收藏与关注、收藏标签编辑、自动同步和手动同步。 |
-| **以图找图** | 接入 SauceNAO，展示匹配来源、相似度和站点链接，Pixiv 结果可直接进入作品详情。支持个人 API Key 与官网查询。 |
-| **下载与管理** | 采集篮逐张选图，批量下载、文件去重、暂停恢复、下载历史与活动热力图。动图支持 ZIP + JSON、GIF 和 MP4。 |
-| **桌面体验** | 日夜主题、磨砂界面、前进／后退与鼠标侧键，提供图片缓存、请求节奏和后台更新设置。 |
+| 一个标签 | 输入 `猫耳` |
+| 几个标签 | 输入 `猫耳;初音ミク`，匹配同时带有这些标签的作品 |
+| 作品 ID | 输入 `pid:123456`，或选「作品 ID」后直接填数字 |
+| 画师 ID 或名字 | 输入 `uid:123456` 或 `author:画师名`，遇到同名画师再从列表里选 |
+| 一张不知道出处的图片 | 点「以图找图」，选择、粘贴或拖入图片。确认上传后由 SauceNAO 查询来源 |
 
-收藏数排序支持标签搜索候选池（最多 500 件）、作者全部可见作品、当前推荐池和榜单。内容范围包括全年龄、R-18、R-18G 及全部可见作品，跟随 Pixiv 账号权限。
+标签最多填 6 个，中英文分号都能分隔。可以筛选作品类型、AI 生成作品、内容范围和发布时间，日期按日本时间计算。按收藏数排序时，标签搜索最多比较 500 件作品。
 
-## 界面
+<a id="web-search"></a>
+### 用网页版搜索动图、漫画和插画
 
-| 日夜主题与设置 | 以图找图 |
+**一直用网页登录**的用户无需额外设置。**平时用 App 授权**的用户按下面三步操作。
+
+1. 在「我的账号 → 资料」中切换到「网页登录（兼容）」，用同一个 Pixiv 账号登录。
+2. 切回「App 授权（推荐）」，打开「设置 → 账号与通知 → 作品搜索」。
+3. 打开「用网页版搜索动图、漫画和插画」，点「保存设置」。账号核对成功后生效。
+
+以后按默认顺序搜标签，选了这三类作品中的一种，就会用网页版查找。「所有作品类型」、按收藏数排序、找画师、看详情和下载仍用 App。
+
+| 账号与通知 | 以图找图 |
 | --- | --- |
-| <img src="assets/readme/settings-dark.png" width="600" alt="夜间主题下的 MOKU 分类设置"> | <img src="assets/readme/source-search.png" width="600" alt="MOKU 以图找图，选择图片并查询来源"> |
+| <img src="assets/readme/settings-dark.png" alt="夜间主题下的作品搜索与 Pixiv 显示设置" width="620"> | <img src="assets/readme/source-search.png" alt="在以图找图页面选择图片或输入 Pixiv 链接" width="620"> |
 
-## 开始使用
+## 🖼️ 浏览与下载
 
-运行环境为 **Windows 10/11 x64**，需要 Microsoft Edge WebView2 Runtime 和可访问 Pixiv 的网络。
-
-1. 在发布页选择 Windows x64 安装版或便携版。[下载最新版](https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/releases/latest)
-2. 安装后启动 MOKU，或完整解压便携包后运行 `MOKU/MOKU.exe`。
-3. 打开「我的账号 → 资料」，选择 App 授权或网页登录，按提示完成 Pixiv 登录。
-4. 搜索或进入「发现」，查看作品，将需要下载的图片加入采集篮。
-5. 选择保存位置、清晰度、格式和文件夹设置，开始下载。
-
-右上角「帮助」提供常用操作和网络诊断。「我的账号 → 设置 → 关于与更新」可检查新版本。升级保留配置与个人数据。
-
-App 授权在系统浏览器中完成，网页登录在 MOKU 的官方登录窗口中完成。选择网页登录后，MOKU 会向 Pixiv 确认会话身份。恢复保存的会话时，会在首次联网读取前完成确认。
-
-### 搜索方式
-
-| 输入 | 用途 |
+| 想做什么 | 在哪里操作 |
 | --- | --- |
-| `猫耳` | 标签搜索 |
-| `猫耳;初音ミク` | 同时匹配多个标签 |
-| `pid:123456` | 查找作品 |
-| `uid:123456` | 打开作者主页 |
-| `author:画师名` | 搜索作者 |
+| 逛榜单、追新作 | 「发现」里有推荐、综合日榜、周榜、月榜、新人榜和原创榜。关注画师的新作可以单独查看。 |
+| 一边搜索一边逛 | 切到别的页面，搜索和画师作品加载会继续。用侧栏箭头或鼠标侧键返回。 |
+| 看大图、翻漫画 | 单击预览，双击查看详情。弹窗里用方向键翻图，按 Esc 关闭。「设置 → 图片预览」可选网格、原比例布局和敏感图片模糊。 |
+| 整理下载文件 | 「设置 → 下载」可指定文件夹和文件命名规则。下载时可以跳过已有文件，暂停后可继续。 |
+| 保存动图 | 可选 GIF、MP4 或 ZIP 帧包。只有转 MP4 需要额外安装支持 `libx264` 的 FFmpeg。 |
+| 找之前下载的图 | 在下载历史里搜标题、画师或作品 ID，可直接打开文件所在的目录。 |
 
-多标签以 `;` 或 `；` 分隔，最多 6 个，每个最多 60 字符。日期筛选按日本时间计算，包含起止当天。
+普通偏好改好后，记得点「保存设置」。请求模式、更新通道和每日检查更新会自动保存。Pixiv 浏览与显示设置会直接同步到官网。SauceNAO 的查询方式和 API Key 用「保存搜图设置」单独保存。
 
-### 常用操作
+<a id="faq"></a>
+## ❓ 常见问题
 
-- **查看作品** — 点击预览，双击打开详情。用方向键翻图，按 Esc 关闭。
-- **整理作品** — 左上角勾选框加入采集篮，❤ 管理收藏，作者名旁的＋／√管理关注。
-- **继续浏览** — 点击作者或标签跳转，返回时恢复页面位置和已加载预览，空白处右键刷新。
-- **同步账号** — 资料页可手动同步，设置可调整自动同步间隔、收藏与关注的默认公开范围。
-- **调整内容显示** — 网页登录后，在「设置 → 账号与通知 → Pixiv 浏览设置」调整 R-18／R-18G、敏感作品和 AI 作品显示，修改自动保存到 Pixiv。
-- **文件命名** — 在「设置 → 下载」选择默认预设，或按顺序点选自定义字段。多页作品保留原始页序，动图用 `ugoira`，扩展名随下载格式添加。
-- **导出动图** — MP4 导出需要支持 `libx264` 的 FFmpeg，将其加入 `PATH` 后启动 MOKU。
+<details>
+<summary><b>官网有这张图，为什么我这里搜不到？</b></summary>
 
-## v2.3.1
+先确认登录的是同一账号，再看作品类型、AI、日期和安全范围。需要查看年龄限制作品时，还要检查 Pixiv 账号的浏览权限。网页登录后可在「设置 → 账号与通知 → Pixiv 浏览与显示」查看。收藏列表还分公开和私密。
 
-- 全选替换搜索内容时保留手选的查询方式。最近搜索会区分同一标签的不同筛选条件。
-- 从关注或收藏进入画师页，可直接返回原来的账号标签页。按 Esc 可按浏览顺序逐层返回。
-- 跨页改选后，采集篮和下载页同步更新。同一批下载保留临时目录，新一批恢复默认设置。
-- 中断后重新提交相同任务可继续下载。文件命名有变化时，先确认原规则再续传。
+</details>
 
-完整记录见 [更新日志](RELEASE_NOTES.md)。
+<details>
+<summary><b>提示网页登录已失效，要退出整个账号吗？</b></summary>
 
-## 常见问题
+不用。点「前往登录管理」，选「网页登录（兼容）」并重新登录。如果平时用 App 授权，登录后切回 App，再到「作品搜索」里开启并保存。遇到网络超时，先打开「使用说明 → 模式与网络 → 网络诊断」检查连接。
 
-### 官网能看到作品，MOKU 里没有
+</details>
 
-先确认使用相同的 Pixiv 账号，并检查作品类型、日期、AI 和内容范围。查看收藏时，还需选择对应的公开或私人范围，再刷新列表。
+<details>
+<summary><b>为什么选择不了 MP4？</b></summary>
 
-作者页按作品显示卡片，一件多页作品可包含多张图片。作者设置的公开范围和 Pixiv 账号的浏览设置会影响可见内容。
+请确认 FFmpeg 支持 `libx264`，把 `ffmpeg.exe` 所在的文件夹加入系统的 `PATH`，再重启 MOKU。只保存 GIF 或 ZIP 可以跳过这一步。
 
-仍有差异时，在问题反馈中附上作品链接、MOKU 版本、登录方式、所在页面和筛选条件。
+</details>
 
-### 网页登录显示待确认或要求重新登录
+<details>
+<summary><b>以图找图会上传我的图片吗？</b></summary>
 
-恢复保存的网页登录后，首次联网读取会确认会话。确认需要可访问 Pixiv 的网络。若提示会话失效，请在 MOKU 的登录管理中重新登录。
+确认查询后，MOKU 会把处理过的图片副本发给 SauceNAO。请勿上传含有隐私信息的图片。可以使用官网查询，也可以在「设置 → 以图找图」里填入自己的 API Key。
 
-网络超时、官网验证和作品权限不足会分别提示。网络诊断位于「使用说明 → 网络诊断」。
+</details>
 
-### 动图无法导出为 MP4
+<details>
+<summary><b>换了便携版，为什么还看得到原来的设置？</b></summary>
 
-安装支持 `libx264` 的 FFmpeg，将其加入 `PATH` 后重新启动 MOKU。ZIP 帧包与 GIF 导出可直接使用。
+安装版和便携版都把本机数据保存在 `%LOCALAPPDATA%\MOKU`。卸载时默认保留，勾选清除个人数据会同时影响两个版本。已经下载的作品文件会保留。
 
-## 从源码运行
+</details>
 
-准备 Python 3.12 和 WebView2 Runtime，在 PowerShell 中运行。
+## 🛠️ 从源码运行
+
+<details>
+<summary>开发环境、目录和 Windows 打包</summary>
+
+准备 Windows x64、Python 3.12 和 WebView2，在 PowerShell 中执行。
 
 ```powershell
 git clone https://github.com/Xirti/Pixiv-Bulk-Image-Downloader.git
@@ -125,41 +159,26 @@ python -m pip install -r requirements.lock
 python moku_app.py
 ```
 
-### 构建便携版
+从 [moku_app.py](moku_app.py) 启动桌面窗口。[web/](web/) 负责交互，[server.py](server.py) 处理本机请求。搜索、账号、下载等功能集中在 [moku/](moku/)。构建工具在 [packaging/](packaging/)，项目文档在 [docs/](docs/)。
 
-安装 Node.js 后，在同一虚拟环境中执行。
+构建开发版还需要 Node.js。生成安装程序时另需 Inno Setup 7。
 
 ```powershell
 python -m pip install -r requirements-build.lock
-powershell -ExecutionPolicy Bypass -File .\make-release.ps1 -Development
+.\packaging\make-release.ps1 -Development
+.\packaging\build-installer.ps1 -Development -SkipBuild -Compiler 'C:\Program Files\Inno Setup 7\ISCC.exe'
 ```
 
-构建结果位于 `dist/MOKU/`，开发便携包位于 `release/development-v版本号/`。正式发行的签名与构建流程见 [发布签名说明](RELEASE_SIGNING.md)。
+生成的压缩包和安装程序位于 `release/`。正式版另需工程验收记录与发布签名，详见[发布说明](docs/RELEASE_SIGNING.md)。
 
-### 构建安装版
+</details>
 
-安装 Inno Setup 7，在构建虚拟环境中执行。
+## 💬 反馈与致谢
 
-```powershell
-.\build-installer.ps1 -Development -Compiler 'C:\Program Files\Inno Setup 7\ISCC.exe'
-```
+遇到问题，欢迎[提个 Issue](https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/issues)。写上 MOKU 版本、Windows 版本、操作步骤和报错原文，作品相关问题可以附原站链接。截图请遮住个人信息，切勿上传密码、Cookie、令牌或 API Key。
 
-安装程序位于 `release/installer-development-v版本号/`。正式构建省略 `-Development`，通过 `-ReleaseKey` 指定发布密钥，并以 `-VerificationRecord` 提供当前源码的工程验证记录。`-SkipBuild` 复用已校验的 `dist/MOKU/`，`-WebViewInstaller` 可附带微软签名的 WebView2 安装程序。
+感谢 [pywebview](https://github.com/r0x0r/pywebview)、[Pillow](https://github.com/python-pillow/Pillow)、[curl_cffi](https://github.com/lexiforest/curl_cffi) 和 [PyInstaller](https://github.com/pyinstaller/pyinstaller) 等项目的开发者。也谢谢每一位愿意回来告诉我们「这里有点不对劲」的朋友。
 
-安装版默认安装到当前用户目录，配置与缓存沿用 `%LOCALAPPDATA%\MOKU`。卸载时可选择清除共用的本机配置、登录状态、缓存和下载历史，默认保留。下载作品文件单独保留。程序内更新继续使用已签名的 ZIP 更新包。
+喜欢画师的作品，记得去原站为他们点赞、留言或关注。🎉
 
-## 反馈与支持
-
-通过 GitHub Issues 提交问题和建议，附上版本号、复现步骤和完整报错文字。界面问题可附截图，作品相关问题请提供作品链接。公开反馈前遮住个人信息。[提交反馈](https://github.com/Xirti/Pixiv-Bulk-Image-Downloader/issues)
-
-请勿提交密码、Cookie、登录令牌或账号数据库。
-
-喜欢一件作品，也请通过详情页的官网链接为画师点赞、收藏或评论，让支持回到创作者身边。
-
-## 许可证与归属
-
-由 **Xirti / Aperia** 开发与维护，项目主页为 [Xirti/Pixiv-Bulk-Image-Downloader](https://github.com/Xirti/Pixiv-Bulk-Image-Downloader)。
-
-源码采用 [MIT License](LICENSE)，允许使用、修改和再分发，分发时须保留版权声明及许可文本。作品版权归各自创作者所有，请遵守作者授权与平台规则。MOKU 为独立开发项目。
-
-[使用声明](USAGE.md) · [隐私说明](PRIVACY.md) · [项目归属](NOTICE.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+**Xirti / Aperia** · [GPL-3.0-only](LICENSE) · [项目归属](docs/NOTICE.md) · [第三方许可](docs/THIRD_PARTY_NOTICES.md) · [安全反馈](docs/SECURITY.md)

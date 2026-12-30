@@ -61,10 +61,28 @@ globalThis.createGalleryViews = function (authorization) {
     // Restoring an evicted history page must use its own exact index. It
     // neither consumes nor overwrites a different request's checkpoint.
     const queued = restoring ? null : pending.get(key);
+    const generation = authorization();
+    let requestedIndex = queued ? queued.index : index || "";
+    let requestedPage = queued?.refresh ? 1 : page;
     return {
-      page: queued?.refresh ? 1 : page,
-      index: queued ? queued.index : index || "",
+      get page() { return requestedPage; },
+      get index() { return requestedIndex; },
       refresh: Boolean(queued?.refresh),
+      async read(parameters, signal, notify, fetchPage) {
+        const events = {signal, progress(state) {
+          requestedIndex = state.index;
+          notify(state);
+        }};
+        try {
+          return await fetchPage(parameters, events);
+        } catch (error) {
+          if (restoring || !requestedIndex || signal.aborted || generation !== authorization() ||
+              !["cache_miss", "source_changed"].includes(error.errorKind)) throw error;
+          invalidate(key);
+          requestedPage = 1;
+          return fetchPage({...parameters, index:"", page:"1", refresh:"1"}, events);
+        }
+      },
       checkpoint(index) {
         if (!restoring) pending.set(key, {index, refresh: false});
       },
@@ -74,9 +92,14 @@ globalThis.createGalleryViews = function (authorization) {
     };
   }
 
-  function clearPopularity() {
+  function clearPopularity(views) {
     popular.clear();
     pending.clear();
+    if (!views) return;
+    const {current, previous, history, restore} = views;
+    if (previous) invalidateSortedSource(previous.source);
+    if (invalidateSortedSource(current)) restore(current);
+    history?.invalidateCachedViews(state => invalidateSortedSource(state.source));
   }
 
   function clear() {
@@ -150,6 +173,16 @@ globalThis.createGalleryEntry = function (views, loads) {
     return automatic || intent.waitingForDownload ? "automatic" : null;
   }
 
+  function revisit({source, artist, detachedSearchKey, baseView}) {
+    // An evicted fallback must never replace the request we are reattaching.
+    const running = loads.has(detachedSearchKey);
+    const cached = running && source.items === null ? views.matchingPage(source) : null;
+    if (cached) return {source:{...source, items:cached.source.items}, artist:cached.artist ?? artist};
+    const reload = source.items === null && baseView === "gallery" && !source.intent && !running;
+    const sorted = source.filters.order === "popular" && ["tags", "uid"].includes(source.context.kind);
+    return {source, artist, reload:reload && (sorted ? "popular" : "search")};
+  }
+
   function start(kind, fallback, refresh) {
     if (intent?.stopped || intent?.waitingForDownload) intent = {...intent, stopped:false, waitingForDownload:false};
     const target = intent || fallback;
@@ -163,6 +196,7 @@ globalThis.createGalleryEntry = function (views, loads) {
   }
 
   return {
+    revisit,
     open, reset, snapshot, restore, resume, start,
     get intent() { return intent; },
     get linked() { return linked; },
@@ -197,4 +231,91 @@ globalThis.createGalleryEntry = function (views, loads) {
     },
     committed() { intent = null; },
   };
+};
+
+// A search has a single displayed page. The pending read and its rollback
+// point belong to search-lifecycle, never to the navigation stack.
+globalThis.GalleryPage = class {
+  constructor() {
+    this.open("猫耳", {kind:"tags", value:"猫耳"},
+      {mode:"safe", workType:"all", includeAi:false, fuzzy:false, startDate:"", endDate:""});
+  }
+
+  open(query, context, filters, snapshot = null, page = 1) {
+    Object.assign(this, {
+      query, context, filters, snapshot, searchRoute:null, page, pages:[page], through:page, perPage:0,
+      ready:false, hasMore:false, ordering:false, items:[], loadedAt:snapshot ? Date.now() : 0,
+    });
+  }
+
+  get incomplete() {
+    return this.context.kind !== "pid" && this.hasMore && this.items.length < this.perPage;
+  }
+
+  beginRead() { this.ready = false; }
+  setFilters(filters) { this.filters = filters; }
+
+  commit(query, context, filters, snapshot, data) {
+    const page = Number(data.page) || 1;
+    const pages = Array.isArray(data.availablePages) ? data.availablePages : data.pageNumbers;
+    Object.assign(this, {
+      query, context, filters, snapshot:data.snapshotId || snapshot, page,
+      searchRoute:data.searchSource ? {searchSource:data.searchSource, webSearchRevision:data.webSearchRevision} : null,
+      pages:Array.isArray(pages) ? pages : [page], through:Number(data.preloadedThrough) || page,
+      hasMore:Boolean(data.hasMore), perPage:data.perPage, ordering:Boolean(data.orderingPending),
+      items:Array.isArray(data.items) ? data.items : [], ready:true, loadedAt:Date.now(),
+    });
+  }
+
+  popular(result, filters) {
+    this.commit(this.query, this.context, {...filters, order:"popular", popularityIndex:result.index},
+      "pop-" + result.index, {items:result.items, page:result.page, availablePages:[1,result.pages], preloadedThrough:result.pages});
+  }
+
+  preloaded(data) {
+    if (!Array.isArray(data.availablePages)) return false;
+    this.pages = data.availablePages;
+    this.through = Math.max(Number(data.preloadedThrough) || this.page, Number(data.page) || this.page);
+    this.hasMore = Boolean(data.hasMore);
+    return true;
+  }
+
+  capture() {
+    return {...this, context:{...this.context}, filters:{...this.filters}, items:this.items.slice(), pages:this.pages.slice()};
+  }
+
+  restore(source) {
+    const {query, filters, context, snapshot, page, pages, through, items, hasMore, perPage, ordering, loadedAt} = source;
+    const ready = source.ready && items !== null;
+    const retain = ready && this.ready && this.items.length > 0 && query === this.query &&
+      snapshot === this.snapshot && page === this.page && JSON.stringify(filters) === JSON.stringify(this.filters) &&
+      items.length === this.items.length && items.every((item, i) => item === this.items[i]);
+    Object.assign(this, {
+      query, context:{...context}, filters:{...filters}, snapshot, searchRoute:source.searchRoute, page, pages:pages.slice(),
+      items:items?.slice() || [], through, hasMore, perPage, ordering, ready, loadedAt,
+    });
+    return retain;
+  }
+
+  remember(item) {
+    const index = this.items.findIndex(row => String(row.id) === String(item.id));
+    if (index >= 0) this.items[index] = item;
+  }
+};
+
+globalThis.galleryContext = function (query) {
+  const match = query.match(/^\s*(pid|uid|author)\s*[:：]\s*(.+)$/i);
+  return match ? {kind:match[1].toLowerCase(), value:match[2].trim()} : {kind:"tags", value:query};
+};
+
+// The displayed page remains unchanged until its request is accepted.
+globalThis.prepareGalleryQuery = function (tag, filters, order) {
+  const query = String(tag || "").trim() || "原创";
+  const options = {
+    mode:filters.mode || "safe", workType:filters.workType || "all",
+    includeAi:Boolean(filters.includeAi), fuzzy:Boolean(filters.fuzzy),
+    startDate:filters.startDate || "", endDate:filters.endDate || "",
+  };
+  if (order === "popular") options.order = order;
+  return {query, context:galleryContext(query), filters:options};
 };

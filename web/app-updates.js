@@ -22,14 +22,14 @@ globalThis.createAppUpdates=function({root,request,beforeRestart,cancelRestart,r
     restart.hidden=!["ready","restarting"].includes(phase);restart.disabled=acting || !state.installable;
     cancel.hidden=!["downloading","verifying"].includes(phase);cancel.disabled=acting;
     progress.hidden=!["downloading","verifying"].includes(phase);progress.max=release?.size || 1;progress.value=state.received;
-    const labels={idle:"尚未检查更新",checking:"正在检查…",current:"当前没有更新版本",available:`可更新至 v${release?.version}`,
-      downloading:`正在下载 · ${Math.min(100,Math.floor(state.received/(release?.size || 1)*100))}%`,verifying:"正在校验更新包…",ready:"更新已准备好",restarting:"正在重启更新…",error:"检查更新失败"};
+    const labels={idle:"尚未检查更新",checking:"正在检查…",current:"已是最新版本",available:`可更新至 v${release?.version}`,
+      downloading:`正在下载 · ${Math.min(100,Math.floor(state.received/(release?.size || 1)*100))}%`,verifying:"正在校验更新包…",ready:"更新已准备好",restarting:"正在重启并安装更新…",error:"检查更新失败"};
     status.textContent=labels[phase];
     const bits=[`当前版本 v${state.current}`];
     if(release)bits.push(`${(release.size/1024/1024).toFixed(1)} MB`);
     if(release?.published)bits.push(`发布于 ${new Date(release.published).toLocaleDateString()}`);
     if(state.error)bits.push(state.error);
-    if(!state.installable && phase==="ready")bits.push("源码运行请使用便携版完成更新");
+    if(!state.installable && phase==="ready")bits.push("正在从源码运行，请下载便携版更新。");
     detail.textContent=bits.join(" · ");
     if(phase==="available" && !state.error){
       const completed=`${state.checked}:${release.version}`;

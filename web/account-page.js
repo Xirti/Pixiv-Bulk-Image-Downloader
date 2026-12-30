@@ -1,6 +1,6 @@
 "use strict";
 
-globalThis.createAccountPage = function ({root,request,escape:esc,allowed,changed,openArtist,openArtwork,readCacheRevision,
+globalThis.createAccountPage = function ({root,request,escape:esc,allowed,changed,openArtist,openArtwork,openListPreview,readCacheRevision,
     choose,selected,canChoose=()=>true,installImages,attachUgoira,report,mode,signedIn,generation=()=>null,connectionChanged,settingsReady=()=>Promise.resolve(),autoPrepare=()=>true,getWork=()=>null,getAuthor=()=>null,openUpdates=()=>{},statistics=null}) {
   const header=root.querySelector("[data-account-profile]"),tools=root.querySelector("[data-account-tools]");
   const peopleRoot=root.querySelector("[data-account-people]"),grid=root.querySelector("[data-account-grid]");
@@ -380,6 +380,36 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
       syncPeopleStatus();
     }
   }
+  // Only a mounted artist page can supply a proof. A selection, prefetched
+  // page or hidden history entry may contain the same work without a visit.
+  let renderedArtist = null;
+  function artistRendered(page, retainedItems = null) {
+    // History copies the array even when it keeps the mounted cards.
+    // Keep the same receipt in flight, including its failure/retry state.
+    if (retainedItems) {
+      if (renderedArtist?.items === retainedItems) renderedArtist.items = page.items;
+      return;
+    }
+    const author = page?.ready && page.context.kind === "uid" ? page.context.value : null;
+    if (!author) renderedArtist = null;
+    else if (renderedArtist?.items !== page.items || renderedArtist.author !== author ||
+        renderedArtist.generation !== generation()) {
+      renderedArtist = {author, items:page.items, generation:generation(), acknowledged:false};
+    }
+  }
+  function markArtistViewed(page) {
+    const shown = renderedArtist;
+    if (!shown || shown.acknowledged || shown.items !== page.items || document.hidden ||
+        page.context.kind !== "uid" || page.context.value !== shown.author ||
+        !signedIn() || shown.generation !== generation()) return;
+    shown.acknowledged = true;
+    void seenWorks(shown.items.filter(work => work.userId === shown.author)).catch(error => {
+      if (renderedArtist !== shown || shown.generation !== generation()) return;
+      shown.acknowledged = false;
+      console.warn("Unable to save the viewed artist works", error);
+    });
+  }
+
   function seenWorks(items){
     if(!updatePreferences.detect)return Promise.resolve();
     const dates={},proofs={};
@@ -396,11 +426,11 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
     if(!allowed())return;
     openArtist(person.id);
   }
-  const interaction=createGalleryInteraction({grid,scrollSurface:root,allowed:()=>active && allowed() && !pending,
+  const interaction=createGalleryInteraction({openListPreview,grid,scrollSurface:root,allowed:()=>active && allowed() && !pending,
     openArtwork:index=>{const item=data?.items?.[index];if(item)openArtwork(item,artworkContext(item));},
     openArtist:item=>openArtist(item.userId),report});
   const ownContext=()=>({context:{kind:"uid",value:profile.uid},resultPage:1});
-  const ownInteraction=createGalleryInteraction({grid:ownGrid,scrollSurface:root,allowed:()=>active && allowed() && !pending,
+  const ownInteraction=createGalleryInteraction({openListPreview,grid:ownGrid,scrollSurface:root,allowed:()=>active && allowed() && !pending,
     openArtwork:index=>{const item=own?.items?.[index];if(item)openArtwork(item,ownContext());},
     openArtist:item=>openArtist(item.userId),report});
 
@@ -579,7 +609,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
             if(version!==revision)return;own=value;ownMode=requestedMode;
           }catch(problem){
             if(version!==revision || signal.aborted)return;
-            own={items:[],error:problem.message || "本人作品暂未读取，可右键刷新重试"};ownMode=requestedMode;
+            own={items:[],error:problem.message || "无法加载你的作品，请右键刷新。"};ownMode=requestedMode;
           }
         }
       }
@@ -619,7 +649,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
       }else if(!["capability","reauth","revoked"].includes(problem.errorKind)){
         retryList=()=>load(refresh,refreshPage);
       }
-      error=problem.message || "账号列表暂未读取";
+      error=problem.message || "无法加载账号列表";
     }
     finally{if(version===revision){controller=null;pending=false;render();prepareNext();}}
   }
@@ -631,7 +661,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
       tags=value;return true;
     }catch(problem){
       if(version!==revision || signal.aborted)return false;
-      error=`收藏分类暂未读取：${problem.message}`;
+      error=`无法加载收藏分类：${problem.message}`;
       retryList=async()=>{
         error="";retryList=null;render();
         // This retry only changes the filter options of the current bookmarks page.
@@ -659,6 +689,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
   }
   function clear(keepView=false,keepScroll=false){
     if(keepScroll)remember();
+    renderedArtist=null;
     void stopBackground();
     for(const reading of bioReads.values())reading.abort();
     bioReads.clear();
@@ -676,7 +707,7 @@ globalThis.createAccountPage = function ({root,request,escape:esc,allowed,change
   root.querySelector("[data-account-own-all]").onclick=()=>{if(allowed() && profile?.uid)openArtist(profile.uid);};
   return {open:async snapshot=>{remember();active=true;if(snapshot)state={...empty(),...structuredClone(snapshot)};restoreTop=state.scroll;await load();},
     snapshot:()=>{remember();return structuredClone(state);},refresh:()=>{remember();return Promise.all([load(true),state.view==="home"?statistics?.refresh():null]);},syncSelection,
-    cachedTags:()=>tags,prepare,stopBackground,checkUpdates,seenWorks,beginFeedVisit,
+    cachedTags:()=>tags,prepare,stopBackground,checkUpdates,seenWorks,beginFeedVisit,artistRendered,markArtistViewed,
     configure(value,loaded){
       if(!loaded)return;
       if(updatePreferences.detect && !value.autoFollowing)stopUpdates();

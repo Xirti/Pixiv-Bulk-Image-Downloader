@@ -17,7 +17,7 @@ venv/
 htmlcov/
 
 # Runtime state and user-owned content
-downloads/
+/downloads/
 logs/
 subject_mvp0/
 *.log

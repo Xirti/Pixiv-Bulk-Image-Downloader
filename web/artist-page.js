@@ -70,6 +70,20 @@ globalThis.createArtistPage = function ({root,fetchJson,nextRequestId,cancelRequ
       }
     }finally{if(hydrating===generation)hydrating=null;}
   }
+  async function resolveName(name, page, refresh, load, signal) {
+    showName(name);
+    const data = await load.readCandidates(signal, readSignal => {
+      const requestId = nextRequestId();
+      readSignal.addEventListener("abort", () => cancelRequest(requestId), {once:true});
+      const query = new URLSearchParams({name, page:String(page), requestId});
+      if (refresh) query.set("refresh", "1");
+      return fetchJson("/api/pixiv/artists?" + query, {signal:readSignal});
+    });
+    signal.throwIfAborted();
+    if (page === 1 && data.candidates.length === 1 && !data.hasMore) return {uid:data.candidates[0].userId};
+    return {candidates:data};
+  }
+
   function showName(query,data=null){
     begin();state={...empty(),kind:"candidates",query,loading:!data,...(data || {})};render();
     if(data && !state.paused)void hydrateCandidates();
@@ -107,5 +121,5 @@ globalThis.createArtistPage = function ({root,fetchJson,nextRequestId,cancelRequ
     else if(state.kind==="candidates" && !controller){begin();void hydrateCandidates();}
   }
   document.addEventListener("selectionchange",()=>{if(renderPending && !mokuHasSelectedText(root))render();});
-  return {showName,showProfile,prepareProfile,clear,suspend,resume,setWorks,setSort,setLoading,snapshot:()=>structuredClone(state),restore};
+  return {resolveName,showName,showProfile,prepareProfile,clear,suspend,resume,setWorks,setSort,setLoading,snapshot:()=>structuredClone(state),restore};
 };

@@ -48,9 +48,9 @@ globalThis.createRequestPolicy = function ({request, cancelPrefetch, resumePrefe
     const limit = limits?.[mode];
     const profile = limit ? `${label} · 静态图最多 ${limit} 路，按网络情况自动调整` : label;
     status.textContent = blockedKind
-      ? "请完成 Pixiv 登录或验证，再继续请求"
+      ? "请先登录 Pixiv 或完成验证，再点「验证完成，继续请求」。"
       : state.cooldownSeconds
-      ? `请求冷却 · 剩余 ${state.cooldownSeconds} 秒`
+      ? `请求过于频繁 · 剩余 ${state.cooldownSeconds} 秒`
       : profile + (state.queued ? ` · ${state.queued} 项排队` : "");
     if (mode === "safe" || waiting) cancelPrefetch();
     else if (wasPaused) resumePrefetch();

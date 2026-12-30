@@ -1,5 +1,53 @@
 "use strict";
 
+// A detail read belongs to one pane. The same artwork may be open in both.
+globalThis.ArtworkDetail = class {
+  item = null;
+  context = null;
+  artworkId = null;
+  pageOffset = 0;
+  loadedAt = 0;
+  needsRender = false;
+  controller = null;
+
+  cancel() {
+    this.controller?.abort();
+    this.controller = null;
+  }
+
+  reset() {
+    this.cancel();
+    this.item = this.context = this.artworkId = null;
+    this.pageOffset = this.loadedAt = 0;
+    this.needsRender = false;
+  }
+
+  async load({item, id, read, remember, display, failed, restoring, signal, settled}) {
+    this.cancel();
+    const owner = this.controller = new AbortController();
+    const cancel = () => owner.abort();
+    signal?.addEventListener("abort", cancel, {once:true});
+    try {
+      signal?.throwIfAborted();
+      if (!item) {
+        item = await read(id, {signal:owner.signal});
+        if (owner.signal.aborted) return;
+        remember(item);
+      }
+      if (!owner.signal.aborted) display(item);
+    } catch (error) {
+      if (restoring) throw error;
+      if (!owner.signal.aborted) failed(error);
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+      if (this.controller === owner) {
+        this.controller = null;
+        settled?.();
+      }
+    }
+  }
+};
+
 // Each renderer shares its own detail state with page navigation.
 globalThis.createArtworkDetailView = function ({fields, escape, stage = null, detail = {item: null}, openOfficial = null, noticeBefore = null, isDownloaded = () => false}) {
   const actions=document.createElement("div");actions.className="cloud-detail-actions";
@@ -69,6 +117,12 @@ globalThis.createArtworkDetailView = function ({fields, escape, stage = null, de
     measureFolds();
     return stage.render(item, {preserve});
   }
-  return {render, reset, refreshDownloadStatus, snapshot:()=>({item:detail.item,stagePage:stage.state().page}), suspend: () => stage?.suspend(), setVisible: value => stage?.setVisible(value), clear: () => {detail.item=null;actions.replaceChildren();notice.hidden=true;notice.replaceChildren();stage.clear();},
+  return {render, reset, refreshDownloadStatus, snapshot:()=>({item:detail.item,stagePage:stage.state().page}),
+    captureReadingPosition() {
+      if (!detail.context) return null;
+      return {item:detail.item, context:detail.context, page:stage.state().page,
+        offset:detail.pageOffset, loadedAt:detail.loadedAt};
+    },
+    suspend: () => stage?.suspend(), setVisible: value => stage?.setVisible(value), clear: () => {detail.item=null;actions.replaceChildren();notice.hidden=true;notice.replaceChildren();stage.clear();},
     restorePage:index=>stage?.restorePage(index), state:()=>stage?.state() || {page:0}};
 };

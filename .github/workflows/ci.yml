@@ -63,9 +63,9 @@ jobs:
       - name: Build release package
         shell: pwsh
         run: |
-          ./build-portable.ps1 -Development
+          ./packaging/build-portable.ps1 -Development
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-          ./make-release.ps1 -SkipBuild -Development
+          ./packaging/make-release.ps1 -SkipBuild -Development
           if ($LASTEXITCODE -ne 0) { throw 'Release package failed' }
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

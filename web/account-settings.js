@@ -11,6 +11,82 @@ globalThis.accountSyncPresentation = function (value,progress,loaded,clearing=fa
   return {busy,disabled:!loaded || clearing || Boolean(progress.clearing) || busy,status};
 };
 
+globalThis.createWebSearchSetting = function ({field, status, loginButton, request, refresh, onRevision, onEdit}) {
+  let session, draft = null, error = null, locked = false, checking = false;
+  function description() {
+    if (session.authMethod === "web") return "已直接使用网页版搜索，无需设置。";
+    if (!session.loggedIn) return "请先在「我的账号」中完成 App 授权。";
+    if (checking) return "正在核对登录账号…";
+    if (error) return error.message;
+    if (draft === true) return "保存时会核对网页版和 App 是否登录了同一账号。";
+    if (draft === false) return "保存后将改用 App 搜索。";
+    return session.webSearchEnabled ? "已开启。仅在按默认顺序搜索标签时使用网页版。"
+      : "仅适用于默认排序的标签搜索。网页版和 App 需登录同一账号。";
+  }
+
+  function paint() {
+    if (!session) return;
+    const web = session.authMethod === "web";
+    field.hidden = web;
+    field.disabled = web || !session.loggedIn || locked || checking;
+    field.checked = web || (draft ?? session.webSearchEnabled);
+    loginButton.hidden = !["reauth", "identity_mismatch"].includes(error?.errorKind);
+    status.className = error ? "setting-error" : "";
+    const text = description();
+    if (status.textContent !== text) status.textContent = text;
+  }
+
+  function setSession(data) {
+    const changed = session?.authorizationGeneration !== data.authorizationGeneration;
+    if (!changed && data.webSearchRevision < session.webSearchRevision) return;
+    const hadDraft = draft !== null;
+    session = data;
+    if (changed) checking = false;
+    if (changed || !data.loggedIn || data.authMethod !== "app" || draft === data.webSearchEnabled) {
+      draft = null;
+      error = null;
+    }
+    onRevision(data.webSearchRevision);
+    paint();
+    if (hadDraft && draft === null) onEdit();
+  }
+
+  field.onchange = () => {
+    draft = field.checked === session.webSearchEnabled ? null : field.checked;
+    error = null;
+    paint();
+    onEdit();
+  };
+  async function save() {
+    const {authorizationGeneration, webSearchRevision} = session;
+    const enabled = draft;
+    const current = () => session.authorizationGeneration === authorizationGeneration;
+    error = null;
+    checking = true;
+    paint();
+    try {
+      const result = await request("/api/auth/web-search", {method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({enabled,authorizationGeneration,webSearchRevision})});
+      if (!current()) return;
+      setSession({...session, ...result});
+      if (draft !== null) throw Error("搜索方式已更改，请核对后重新保存。");
+    } catch (problem) {
+      if (!current()) return;
+      await refresh();
+      if (!current() || draft === null) return;
+      error = problem;
+      throw problem;
+    } finally {
+      if (current()) { checking = false; paint(); }
+    }
+  }
+  return {
+    setSession, save,
+    get dirty() { return draft !== null; },
+    setLocked(value) { locked = value; paint(); },
+  };
+};
+
 globalThis.createPixivDisplaySettings = function ({root,request,session,reconcile,login}) {
   const fields=[...root.querySelectorAll('[data-pixiv-setting]')];
   const message=root.querySelector('[data-pixiv-display-status]');
@@ -31,7 +107,7 @@ globalThis.createPixivDisplaySettings = function ({root,request,session,reconcil
     refresh.hidden=!connected;refresh.disabled=busy;
     loginButton.hidden=connected;
     ageHint.hidden=!connected || !state || state.canChangeAge;
-    message.textContent=!connected?'此项需网页登录，请在登录管理中选择网页登录。':
+    message.textContent=!connected?'请在「登录管理」中切换到「网页登录」，再修改这些选项。':
       busy?notice:error || notice || (state?'修改后自动保存到 Pixiv。':'正在读取…');
   }
   function run(change=null,refreshState=false){
@@ -60,7 +136,7 @@ globalThis.createPixivDisplaySettings = function ({root,request,session,reconcil
           error=problem.message;notice='';
           if(writing){
             writeError=error;state=null;needsReadback=true;
-            notice='正在核对官网设置…';paint();
+            notice='正在核对 Pixiv 上的设置…';paint();
           }
           await reconcile(null);
           if(!writing || operation!==active)return;
@@ -72,14 +148,14 @@ globalThis.createPixivDisplaySettings = function ({root,request,session,reconcil
         const current=session();
         if(current.generation!==result.authorizationGeneration || current.browsingGeneration!==result.browsingGeneration){
           state=null;needsReadback=true;
-          error='浏览设置已变化，请重新读取。';notice='正在核对官网设置…';paint();
+          error='浏览设置已更改，请刷新。';notice='正在核对 Pixiv 上的设置…';paint();
           continue;
         }
         state=result.settings;needsReadback=false;browsingGeneration=current.browsingGeneration;
         error='';notice='';
         if(change){
-          if(state[change.key]!==change.value)error=writeError || '官网当前值与所选设置不同。';
-          else notice=writing?'已保存到 Pixiv。':'已核对官网设置。';
+          if(state[change.key]!==change.value)error=writeError || 'Pixiv 上的设置与所选选项不一致，请刷新后重试。';
+          else notice=writing?'已保存到 Pixiv。':'已确认更改保存在 Pixiv 上。';
         }
         return;
       }
@@ -117,7 +193,7 @@ globalThis.createPixivDisplaySettings = function ({root,request,session,reconcil
   };
 };
 
-globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,clearCache}) {
+globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,clearCache,webSearch}) {
   const fields=[...root.querySelectorAll("[data-setting]")],dirty=new Map();
   const namingField=fields.find(field=>field.dataset.setting==="downloadNaming");
   let namingStamp, displayedNamingStamp;
@@ -165,7 +241,15 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
     const page=root.closest('.workspace-page');page.scrollTop=Math.min(page.scrollTop,root.offsetTop);
   });
   search.addEventListener('input',showCategory);showCategory();
+  let saveVisible=false;
+  const hasDraft=()=>dirty.size>0 || Boolean(webSearch?.dirty);
+  function syncSaveJump(){jump.hidden=saveVisible || !hasDraft();}
+  function draftChanged(){
+    syncSaveJump();
+    if(!saving)status.textContent=hasDraft()?"有未保存的设置":"";
+  }
   function syncDependencies(){
+    webSearch?.setLocked(!preferencesLoaded || Boolean(saving));
     const automatic=root.querySelector('[data-setting="autoLoadPages"]'),visible=root.querySelector('[data-setting="showLoadButton"]');
     visible.disabled=automatic.disabled || !automatic.checked;
     browseButton.disabled=!preferencesLoaded || Boolean(saving || folderChoice);
@@ -173,14 +257,20 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
   const valueOf=field=>field===namingField?naming.value():field.type==="checkbox"?field.checked:field.value.trim();
   const sameValue=(field,a,b)=>field===namingField?JSON.stringify(a)===JSON.stringify(b):a===b;
   function edited(field){
-    const key=field.dataset.setting,value=valueOf(field),submitted=saving?.get(key);
+    const key=field.dataset.setting,value=valueOf(field),submitted=saving?.submitted.get(key);
     if(saved && sameValue(field,value,saved[key]) && (!submitted || sameValue(field,submitted.value,value))){
       dirty.delete(key);
       if(field===namingField && !naming.editing)displayedNamingStamp=namingStamp;
     }
     else if(field===namingField)dirty.set(key,{value,stamp:displayedNamingStamp});
     else dirty.set(key,{value});
-    status.textContent=dirty.size?"有未保存的设置":"";jump.hidden=dirty.size===0;
+    draftChanged();
+  }
+  if(typeof IntersectionObserver==="function"){
+    new IntersectionObserver(([entry])=>{
+      saveVisible=entry.intersectionRatio===1;
+      syncSaveJump();
+    },{threshold:1}).observe(button);
   }
   jump.onclick=()=>{
     const page=root.closest(".workspace-page"),footer=button.closest(".settings-footer");
@@ -233,50 +323,65 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
     }
   };
   async function saveChanges(){
-    if(saving)return false;
+    if(saving || !preferencesLoaded)return false;
     if(naming?.editing){status.textContent="请先应用或取消正在编辑的命名预设。";return false;}
+    if(!hasDraft()){status.textContent="没有需要保存的改动";return true;}
     const submitted=new Map(dirty);
     const changes=Object.fromEntries([...submitted].map(([key,edit])=>[key,edit.value]));
-    if(!Object.keys(changes).length){status.textContent="设置已保存";return true;}
     if(changes.syncMinutes!==undefined && (!/^[0-9]+$/.test(changes.syncMinutes) || BigInt(changes.syncMinutes)<3n)){
-      status.textContent="同步间隔至少为 3 分钟，请输入整数。";root.querySelector('[data-setting="syncMinutes"]').focus();return false;
+      status.textContent="请输入不小于 3 的整数，单位为分钟。";root.querySelector('[data-setting="syncMinutes"]').focus();return false;
     }
     const current=revision;
     // Protect unsent typing. Once submitted, a later picker result is a new
     // draft, even if it selects the directory from before this save.
     if(folderChoice && submitted.has("saveRoot"))folderChoice.edited=false;
-    saving=submitted;button.disabled=true;jump.disabled=true;fields.forEach(field=>field.disabled=true);
+    saving={submitted};
+    button.disabled=jump.disabled=true;
+    fields.forEach(field=>field.disabled=true);
     syncDependencies();
+    status.textContent="正在保存…";
+    let preferencesSaved=false;
+    // A close during the first write also waits for the account check that follows.
+    async function commit(){
+      if(submitted.size){
+        const value=await save(changes,submitted.get("downloadNaming")?.stamp);
+        if(current!==revision)return;
+        for(const [key,edit] of submitted)if(dirty.get(key)===edit)dirty.delete(key);
+        preferencesSaved=true;
+        update(value);
+      }
+      if(webSearch?.dirty)await webSearch.save();
+    }
     try{
-      const value=await save(changes,submitted.get("downloadNaming")?.stamp);
+      saving.promise=commit();
+      await saving.promise;
       if(current!==revision)return false;
-      for(const [key,edit] of submitted)if(dirty.get(key)===edit)dirty.delete(key);
-      saving=null;
-      update(value);
-      status.textContent=dirty.size?"本次设置已保存，另有未保存的改动":"设置已保存";
-      return dirty.size===0;
+      status.textContent=hasDraft()?"设置已保存。还有新的改动未保存。":"设置已保存";
+      return !hasDraft();
     }catch(error){
       if(current===revision){
-        status.textContent=error.message;
+        const message=(preferencesSaved?"其他设置已保存。":"")+error.message;
+        status.textContent=message;
         if(error.errorKind==="naming_conflict"){
           const reload=document.createElement("button");
           reload.type="button";
-          reload.textContent="放弃本窗口的命名改动，载入最新预设";
+          reload.textContent="放弃本次修改，载入最新命名预设";
           reload.onclick=()=>{
             dirty.delete("downloadNaming");
             naming.reset();
             showSavedNaming();
-            jump.hidden=dirty.size===0;
-            status.textContent=dirty.size?"有未保存的设置":"已载入最新命名预设";
+            syncSaveJump();
+            status.textContent=hasDraft()?"有未保存的设置":"已载入最新命名预设";
           };
           status.append(reload);
         }
-        report(error.message);
+        report(message);
       }
       return false;
     }finally{
       if(current===revision){
         saving=null;
+        syncSaveJump();
         button.disabled=!preferencesLoaded;
         jump.disabled=!preferencesLoaded;
         fields.forEach(field=>field.disabled=!preferencesLoaded);
@@ -307,16 +412,17 @@ globalThis.createAccountSettings = function ({root,save,browse,report,syncNow,cl
         else if(field.value!==String(next))field.value=next;
       }
     }
-    jump.hidden=dirty.size===0;
+    syncSaveJump();
     syncDependencies();
     const action=accountSyncPresentation(value,progress,loaded,clearing);
     syncButton.disabled=action.disabled;
     if(sync.textContent!==action.status)sync.textContent=action.status;
   }
   return {
-    update,
+    update, draftChanged,
+    waitForSave:()=>saving?.promise,
     get choosingFolder(){return Boolean(folderChoice);},
-    get dirty(){return dirty.size>0 || Boolean(saving) || Boolean(naming?.dirty);},
+    get dirty(){return hasDraft() || Boolean(saving) || Boolean(naming?.dirty);},
     saveForExit(){
       if(naming?.dirty && !naming.applyDraft())return false;
       naming?.reset();
