@@ -182,21 +182,21 @@ python -m pip install -r requirements-build.lock
 
 哦对了
 
-今日新增任务~🤓终末地工业即刻启动！😋
-本次生产目标是🤔——pizza！🥰
-pizza party ~ 🤗it's coming coming soon ~😉
-build it up ~ 👍fire it up ~👍
-taaaake a bite🤩
-pizza party ~ 🤗from talos- to you ~😉
-one for me 😋
-and one for you😘
-pizza party ~ 🤗it's coming coming soon ~😉
-cut it up ~ 👍pick it up ~👍
-taaaake a bite😍
-pizza party ~ 🤗it's coming coming soon ~😉
-one for me 😋
-and one for you😘
-自动生产~💪自动切片~🤜自动检测~👀自动试吃~👅
-自动生产~💪自动切片~🤜自动检测~👀自动试吃~👅
-生产继续~❤️试吃继续~❤️生产继续~❤️试吃继续~❤️
-原料充足~😃设备正常~😄肚子异常~😱原因不详~🤯
+今日新增任务\~🤓终末地工业即刻启动！😋<br>
+本次生产目标是🤔——pizza！🥰<br>
+pizza party \~ 🤗it's coming coming soon \~😉<br>
+build it up \~ 👍fire it up \~👍<br>
+taaaake a bite🤩<br>
+pizza party \~ 🤗from talos- to you \~😉<br>
+one for me 😋<br>
+and one for you😘<br>
+pizza party \~ 🤗it's coming coming soon \~😉<br>
+cut it up \~ 👍pick it up \~👍<br>
+taaaake a bite😍<br>
+pizza party \~ 🤗it's coming coming soon \~😉<br>
+one for me 😋<br>
+and one for you😘<br>
+自动生产\~💪自动切片\~🤜自动检测\~👀自动试吃\~👅<br>
+自动生产\~💪自动切片\~🤜自动检测\~👀自动试吃\~👅<br>
+生产继续\~❤️试吃继续\~❤️生产继续\~❤️试吃继续\~❤️<br>
+原料充足\~😃设备正常\~😄肚子异常\~😱原因不详\~🤯
