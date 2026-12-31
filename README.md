@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">MOKU</h1>
-<p align="center"><strong>Windows 上的 Pixiv 浏览、收藏与下载工具</strong></p>
+<p align="center"><strong>Pizza party~ It's coming coming soon~</strong></p>
 <p align="center">集浏览、下载、收藏、榜单、账号管理为一体的工具。</p>
 
 <p align="center">
